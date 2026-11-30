@@ -1,6 +1,18 @@
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
-import type { Envelope, RemoteItem, RemoteVault, SyncRemote, VaultMeta, VaultStore } from "@logicsrc/opencreds";
+import { EmailRecoveryError } from "@logicsrc/opencreds";
+import type {
+  EmailRecoveryClient,
+  EmailRecoveryStatus,
+  Envelope,
+  EscrowEnrollment,
+  EscrowMaterial,
+  RemoteItem,
+  RemoteVault,
+  SyncRemote,
+  VaultMeta,
+  VaultStore,
+} from "@logicsrc/opencreds";
 import { readIdentity, resolveApiUrl } from "@logicsrc/plugin-credential-sharing";
 
 /**
@@ -89,6 +101,83 @@ export function createAccountRemote(apiUrl: string, token: string, email?: strin
 
     async reset() {
       await call("DELETE", "/api/opencreds/vault");
+    },
+  };
+}
+
+/**
+ * Email recovery for the personal vault (`logicsrc vault recovery …`,
+ * `logicsrc vault recover --email`): apps/pwa /api/opencreds/recovery.
+ *
+ * Same scope rule as sync: it protects the account's vault, so a --home vault
+ * gets it only with LOGICSRC_VAULT_SYNC=on. Turning sync off does not turn
+ * recovery off; the two are independent.
+ */
+export function accountRecoveryFor(store: VaultStore): EmailRecoveryClient | undefined {
+  const setting = (process.env.LOGICSRC_VAULT_SYNC || "").toLowerCase();
+  if (setting !== "on" && resolve(store.baseDir) !== resolve(defaultVaultDir())) return undefined;
+  const identity = readIdentity();
+  if (!identity?.apiToken) return undefined;
+  return createRecoveryClient(resolveApiUrl(identity), identity.apiToken, identity.email);
+}
+
+export function createRecoveryClient(
+  apiUrl: string,
+  token: string,
+  email?: string,
+  fetchImpl: typeof fetch = fetch,
+): EmailRecoveryClient {
+  const base = apiUrl.replace(/\/+$/, "");
+  const host = (() => {
+    try {
+      return new URL(base).host;
+    } catch {
+      return base;
+    }
+  })();
+
+  async function call(method: string, path: string, body?: unknown): Promise<Record<string, unknown>> {
+    const res = await fetchImpl(`${base}/api/opencreds/recovery${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new EmailRecoveryError(
+        String(json.error || `${host} answered HTTP ${res.status}`),
+        res.status,
+        typeof json.code === "string" ? json.code : undefined,
+        typeof json.checkoutUrl === "string" ? json.checkoutUrl : undefined,
+      );
+    }
+    return json;
+  }
+
+  return {
+    label: email ? `${host} (${email})` : host,
+    async status() {
+      return (await call("GET", "")) as unknown as EmailRecoveryStatus;
+    },
+    async checkout() {
+      const body = await call("POST", "/checkout");
+      return { url: String(body.url), priceUsd: Number(body.priceUsd) };
+    },
+    async enroll(payload: EscrowEnrollment) {
+      const body = await call("POST", "/enroll", payload);
+      return { enrolled: Boolean(body.enrolled), email: String(body.email ?? "") };
+    },
+    async start() {
+      const body = await call("POST", "/start");
+      return { sent: Boolean(body.sent), email: typeof body.email === "string" ? body.email : undefined };
+    },
+    async claim(code: string) {
+      return (await call("POST", "/claim", { code })) as unknown as EscrowMaterial;
+    },
+    async disable() {
+      const body = await call("DELETE", "");
+      return { disabled: Boolean(body.disabled) };
     },
   };
 }

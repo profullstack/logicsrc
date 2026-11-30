@@ -122,6 +122,42 @@ rotating the key and re-encrypting, because the key they held is a key they may
 have kept. Partial sharing is not a feature of a shared key; it is a second
 vault.
 
+## Email recovery escrow
+
+Email recovery (opt-in, paid) is a LogicSRC account feature, not part of the
+format: a vault that never enrolls is untouched by it. The security trade-off is
+in [security.md](./security.md#email-recovery-opt-in-paid); the construction is:
+
+```
+user key K (32 bytes)
+      │
+      └─ AES-256-GCM(E, K, AAD = "<ns>:vault:email-escrow:v1|<vault createdAt>") → escrow blob
+
+E (32 random bytes, client-side, never sent whole)
+      ├─ S = 32 random bytes          → server, AES-256-GCM under VAULT_ESCROW_KEY
+      │                                  (AAD binds the user id; key_version for rotation)
+      └─ U = E XOR S                  → emailed once as the recovery code, never stored
+```
+
+- **XOR, not a threshold scheme.** Two shares, both required: a 2-of-2 split is
+  XOR, and XOR with a uniformly random S makes U uniformly random too, so each
+  share alone carries no information about E.
+- **The AAD carries `createdAt`.** It survives password changes and changes on
+  `init`, so an escrow blob cannot be replayed against a different vault.
+- **The recovery code** is U in Crockford base32 (the alphabet of the offline
+  recovery key): 55 characters for 256 bits plus 19 zero bits, then a 5-character
+  check group, the first 25 bits of
+  `SHA-256("opencreds:email-recovery-code:v1" || U)`. Twelve groups of five. The
+  check group catches a typo before a one-time code is requested or spent;
+  a well-formed but wrong code fails the GCM tag on the escrow blob instead
+  ("recovery code doesn't match").
+- **After recovery** the client re-wraps K under the new password, replaces the
+  offline recovery key, and re-enrolls with a fresh E, S and U. K itself does not
+  change, so not one item is re-encrypted.
+- **One-time codes** are 8 digits, stored as an HMAC under the server escrow key
+  (a dump of the codes table alone cannot brute-force a live one), 15 minutes,
+  5 attempts, single use.
+
 ## Randomness
 
 Every IV, salt, user key and recovery key MUST come from a cryptographic RNG

@@ -16,6 +16,7 @@ import { autoRotationRouter } from "./routes/auto-rotation.mjs";
 import { sweepAutoRotation } from "./lib/auto-rotation.mjs";
 import { apiKeysRouter } from "./routes/apikeys.mjs";
 import { opencredsRouter } from "./routes/opencreds.mjs";
+import { vaultRecoveryRouter } from "./routes/vault-recovery.mjs";
 import { keyringRouter } from "./routes/keyring.mjs";
 import { keyringShareRouter, publicKeysRouter } from "./routes/keyring-share.mjs";
 import { cliRouter } from "./routes/cli.mjs";
@@ -97,6 +98,7 @@ app.use(autoRotationRouter); // paid automatic rotation: CoinPay checkout + /api
 app.use(rotationRouter);  // /api/credshare/teams/:slug/rotation* + /teams/:slug/rotation (plan + run queue, never values)
 app.use(apiKeysRouter);   // /api/keys (session or a person's lsk_ key; never a machine key)
 app.use(opencredsRouter); // /api/opencreds/* — personal vault sync (session or lsk_ Bearer)
+app.use(vaultRecoveryRouter); // /api/opencreds/recovery/* + /settings/vault-recovery/* — opt-in paid email recovery
 app.use(keyringShareRouter); // /api/keyring/share: the public-keys share link (session or person key)
 app.use(keyringRouter);   // /api/keyring/* + /keyring — SSH keys / key pairs, ciphertext only
 app.use(cliRouter);       // /cli/authorize, /cli/token, /api/me

@@ -58,6 +58,15 @@ export function recoveryLabel(namespace: Namespace): string {
   return `${namespace}:vault:recovery:v1`;
 }
 
+/**
+ * Associated data for the email-recovery escrow copy of the user key. Not an
+ * HKDF label: the escrow key is random, not derived, so the label only binds
+ * the ciphertext to its purpose (and, with the vault's createdAt, to one vault).
+ */
+export function emailEscrowLabel(namespace: Namespace): string {
+  return `${namespace}:vault:email-escrow:v1`;
+}
+
 export function itemLabel(namespace: Namespace, version: number, id: string): string {
   return `${namespace}:vault:item:${version}:${id}`;
 }

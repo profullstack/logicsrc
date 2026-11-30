@@ -285,3 +285,13 @@ describe("validate", () => {
     expect(result.code).toBe(2);
   });
 });
+
+describe("email recovery in the standalone binary", () => {
+  it("is an account feature: recover --email and recovery commands exit 1 and point at logicsrc login", async () => {
+    for (const args of [["recover", "--email"], ["recovery", "status"], ["recovery", "enable"]]) {
+      const result = await cli(args);
+      expect(result.code, args.join(" ")).toBe(1);
+      expect(result.stderr).toMatch(/logicsrc login/);
+    }
+  });
+});

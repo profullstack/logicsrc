@@ -113,6 +113,53 @@ Consequences worth stating in a product's own docs:
   give them access, because it does not have the key. This is a feature, and it
   means a grant requires an authorized member to be online.
 
+## Email recovery (opt-in, paid)
+
+The LogicSRC account service offers a second way back into a personal (`user`
+profile) vault: `logicsrc vault recovery enable`, $5 once per account. It is off
+unless the person turns it on, and it changes the threat model for those who
+do. A vault that is never enrolled stays exactly as described above: the server
+holds nothing that can open it.
+
+**What enrolling stores.** The client draws a random 32-byte escrow key E,
+encrypts the user key under it, and splits E into two XOR shares, S and U. The
+server stores the escrowed blob and S, with S encrypted under the server's own
+escrow key (`VAULT_ESCROW_KEY`). U is rendered as a recovery code, emailed to
+the account address once ("keep this email"), and dropped: no table has a
+column for it. Each share alone is uniformly random and says nothing about E.
+The crypto is in [crypto.md](./crypto.md#email-recovery-escrow).
+
+**What recovering needs.** `logicsrc vault recover --email` needs the recovery
+code from the enrollment email (U) and a fresh 8-digit one-time code the server
+mails at that moment (15 minutes, 5 tries, single use, 3 requests an hour),
+plus a signed-in LogicSRC CLI. The server releases S only against that code,
+logs the claim and mails a "your vault email recovery was used" notice. The
+client recombines E, decrypts the user key, checks it opens an item, sets a new
+master password, issues a new offline recovery key and re-enrolls with fresh
+shares, so the code just used is dead.
+
+What this does and does not hold against, stated plainly:
+
+- **A stolen database, even with the server's environment (the escrow key):**
+  cannot open an enrolled vault. It yields the blob and S, and E also needs U,
+  which only the enrollment email has.
+- **The enrollment email alone:** cannot open the vault. It is U without S, and
+  S is released only to a signed-in account that also receives a fresh code.
+- **A live compromise of the server while a person enrolls or recovers:** can
+  open that vault. Enrollment hands U to the server in transit so it can be
+  mailed, and a claim hands S back out; code running on the server at that
+  moment sees what it needs.
+- **The person's mailbox together with a live server compromise, or the
+  mailbox together with their LogicSRC sign-in:** can open the vault. The
+  mailbox holds U and receives the one-time code; the account (or the server)
+  supplies S. This is the reason the feature is opt-in: it moves part of the
+  vault's safety onto the security of an email account.
+- **The account operator** can see that a person enrolled, when, and when they
+  recovered; never the contents.
+
+Turning it off (`logicsrc vault recovery disable`, or Settings) deletes the
+escrowed blob and S on the server, after which the emailed code is useless.
+
 ## Reporting
 
 Security issues in the specification or the reference implementation:
