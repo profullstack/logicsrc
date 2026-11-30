@@ -52,6 +52,24 @@ opencreds recover         # unlock with the recovery key, set a new password
 A password change re-wraps the user key. Not one item is re-encrypted, which is
 why it is instant on a vault of any size.
 
+### Email recovery (`logicsrc vault` only)
+
+```bash
+logicsrc vault recovery status [--json]   # enrolled? since? email (masked)? purchased?
+logicsrc vault recovery buy               # CoinPay checkout link ($5, lifetime)
+logicsrc vault recovery enable            # enroll; emails a recovery code to keep
+logicsrc vault recovery disable           # server deletes its escrow share and blob
+logicsrc vault recover --email            # recovery code + fresh one-time code, then a new password
+```
+
+An opt-in, paid account feature; the standalone `opencreds` binary has no
+account and exits 1 with a pointer to `logicsrc login`. `enable` exits 1 and
+prints the checkout link when the purchase is missing. `recover --email` works
+with the vault locked, exits 3 when the recovery code does not match, prints the
+new offline recovery key once, and re-enrolls automatically (it warns loudly,
+exit 0, if that last step fails). The trade-off is in
+[security.md](./security.md#email-recovery-opt-in-paid).
+
 ## Items
 
 ```bash

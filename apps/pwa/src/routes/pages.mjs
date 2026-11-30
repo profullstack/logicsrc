@@ -13,6 +13,7 @@ import { CLI_HINT } from "../lib/cli-hint.mjs";
 import { bulkUnlockCard, vaultPageBody } from "../lib/vault-page.mjs";
 import { keyFingerprint } from "../lib/keyfp.mjs";
 import { teamAudit } from "./credshare.mjs";
+import { vaultRecoveryCard } from "./vault-recovery.mjs";
 import { config } from "../config.mjs";
 import { COLUMNS, renderProfileFields, validateProfile } from "@profullstack/profile";
 import { profiles } from "../lib/profile.mjs";
@@ -313,6 +314,7 @@ pagesRouter.get("/settings", requireAuth, async (req, res) => {
   if (recoveryToken) clearCeremony(res, "recovery");
   const err = req.query.err ? String(req.query.err).slice(0, 200) : "";
   const keysHtml = keys.length ? keys.map((k) => keyRow(req, k)).join("") : `<div class="faint mono" style="font-size:.78rem;padding:6px 0">no keys yet</div>`;
+  const recoveryCardHtml = await vaultRecoveryCard(req);
   const body = `${appBar(req)}
   <main class="wrap" style="max-width:720px;padding-top:30px">
     <h1 style="font-size:1.5rem;margin-bottom:20px">Settings</h1>
@@ -364,6 +366,7 @@ pagesRouter.get("/settings", requireAuth, async (req, res) => {
           <button class="btn">Create key</button>
         </form>
       </div></div>
+    ${recoveryCardHtml}
     <div class="card" style="margin-top:20px"><div class="card-head"><span class="h">Emergency recovery</span></div>
       <div class="card-body">
         <p class="dim" style="font-size:.85rem;margin-top:0">Create a single-use recovery token for your password manager. The server stores only a hash; if you lose the plaintext, it cannot be recovered. Creating a new token revokes older ones.</p>

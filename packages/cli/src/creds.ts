@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import { registerCredsCommands } from "@logicsrc/opencreds/commands";
-import { accountRemoteFor } from "./vault-sync.js";
+import { accountRecoveryFor, accountRemoteFor } from "./vault-sync.js";
 
 /**
  * `logicsrc vault …`
@@ -53,6 +53,14 @@ gets it with: logicsrc login, then logicsrc vault sync.
   logicsrc vault sync --status                             what is synced, what is waiting
   LOGICSRC_VAULT_SYNC=off                                  turn it off (a --home vault never syncs)
 
+Lost the master password? The offline recovery key from init works:
+  logicsrc vault recover
+Email recovery (opt-in, $5 lifetime) is a second way back in, through your account email:
+  logicsrc vault recovery buy                              CoinPay checkout link
+  logicsrc vault recovery enable                           emails you a recovery code to keep
+  logicsrc vault recover --email                           that code + a fresh emailed one-time code
+  logicsrc vault recovery status | disable
+
 Help for any command: logicsrc vault <command> --help   (or: logicsrc vault help <command>)
 `;
 
@@ -68,5 +76,5 @@ export function registerOpenCredsCommands(program: Command): void {
     .addHelpText("after", VAULT_GUIDE);
 
   // Logged in: the vault syncs to the account around every command.
-  registerCredsCommands(vault, { remote: accountRemoteFor });
+  registerCredsCommands(vault, { remote: accountRemoteFor, emailRecovery: accountRecoveryFor });
 }

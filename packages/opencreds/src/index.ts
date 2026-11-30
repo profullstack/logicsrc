@@ -53,6 +53,7 @@ export {
   wrapLabel,
   authLabel,
   recoveryLabel,
+  emailEscrowLabel,
   itemLabel,
   databaseLabel,
   assertUsableNamespace,
@@ -176,6 +177,33 @@ export {
   type SyncReport,
   type SyncState,
 } from "./sync.js";
+
+export {
+  EmailRecoveryError,
+  RecoveryCodeMismatchError,
+  RECOVERY_CODE_CHARS,
+  RECOVERY_CODE_CHECK_CHARS,
+  RECOVERY_CODE_CHECK_PREFIX,
+  RECOVERY_CODE_DATA_CHARS,
+  combineEscrowKey,
+  enrollEmailRecovery,
+  escrowAad,
+  formatRecoveryCode,
+  openEscrow,
+  parseRecoveryCode,
+  prepareEnrollment,
+  recoverUserKeyByEmail,
+  runEmailRecovery,
+  sealEscrow,
+  splitEscrowKey,
+  xorBytes,
+  type EmailRecoveryClient,
+  type EmailRecoveryPrompts,
+  type EmailRecoveryResult,
+  type EmailRecoveryStatus,
+  type EscrowEnrollment,
+  type EscrowMaterial,
+} from "./email-recovery.js";
 
 export { auditEvent, fingerprint, type AuditInput } from "./audit.js";
 

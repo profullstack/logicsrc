@@ -12,6 +12,7 @@ import { get } from "../db.mjs";
 import { requireAuth } from "../lib/session.mjs";
 import { api, requireMember } from "./credshare.mjs";
 import { autoRotationState, createCheckout, settleWebhook, verifySignature, AUTO_ROTATION_PRICE_USD, AUTO_ROTATION_DAYS } from "../lib/auto-rotation.mjs";
+import { isVaultRecoveryEvent, settleVaultRecoveryWebhook } from "../lib/vault-recovery.mjs";
 
 export const autoRotationRouter = Router();
 
@@ -49,10 +50,16 @@ autoRotationRouter.post("/api/credshare/teams/:slug/rotation/auto/checkout", api
   res.status(201).json({ sessionId: session.id, url: session.url, priceUsd: AUTO_ROTATION_PRICE_USD, days: AUTO_ROTATION_DAYS });
 }));
 
+// The one CoinPay webhook for this app: the signature is verified once, then the
+// event goes to its product by metadata.purpose. "vault_recovery" (email
+// recovery, lib/vault-recovery.mjs) settles there; everything else goes to the
+// automatic-rotation settler exactly as before.
 autoRotationRouter.post("/api/coinpay/webhook", async (req, res) => {
   if (!verifySignature(req.rawBody, req.get("x-coinpay-signature"))) return res.status(401).json({ error: "Invalid signature" });
   try {
-    const result = await settleWebhook(req.body);
+    const result = isVaultRecoveryEvent(req.body)
+      ? await settleVaultRecoveryWebhook(req.body)
+      : await settleWebhook(req.body);
     console.log("coinpay webhook", JSON.stringify(result));
     res.json({ received: true, ...result });
   } catch (e) {
