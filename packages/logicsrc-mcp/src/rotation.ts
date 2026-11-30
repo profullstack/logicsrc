@@ -136,7 +136,7 @@ export function registerRotation(server: McpServer, options: RotationToolsOption
     {
       title: "Set Key Rotation Instructions",
       description:
-        "Store rotation instructions for one key as its encrypted __ROTATE__<KEY> entry (logicsrc teams rotation-set). spec is the JSON spec: {method, url?, steps?, consumers?, note?, provider?, recipe?, format?, length?, command?}. A wallet, signing or banned-provider key can never be made automatic.",
+        "Store rotation instructions for one key as its encrypted __ROTATE__<KEY> entry (logicsrc teams rotation-set). spec is the JSON spec: {method, url?, steps?, consumers?, note?, provider?, recipe?, format?, length?, command?}. A wallet, signing or banned-provider key can never be made automatic, and an OAuth client id (*_CLIENT_ID) only takes method identifier or manual: it is an identifier, never rotated.",
       inputSchema: {
         team: z.string(),
         project: z.string(),

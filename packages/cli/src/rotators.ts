@@ -1,6 +1,6 @@
 import { createHash, createHmac, generateKeyPairSync, pbkdf2Sync, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { generateRandomSecret } from "./rotation-catalog.js";
+import { generateRandomSecret, isIdentifier } from "./rotation-catalog.js";
 import { localVersion } from "./update.js";
 
 /**
@@ -322,16 +322,29 @@ async function coinpayBusiness(ctx: RotatorContext, match: (b: any) => boolean):
  * DELETE for a scoped key, or regenerating the legacy slot (its new value is
  * thrown away unread) for the legacy key.
  */
+/**
+ * An OAuth client id (COINPAY_CLIENT_ID) is registered in CoinPay's
+ * oauth_clients; it is not an API key. "Rotating" it with a freshly minted
+ * cp_live_ key leaves the app sending an unknown client_id (invalid_client).
+ */
+const IDENTIFIER_REFUSAL = "an OAuth client id is an identifier registered at CoinPay, not a secret: the CoinPay rotators never rotate it";
+
+function refuseIdentifier(ctx: Pick<RotatorContext, "key">): void {
+  if (isIdentifier(ctx.key)) throw new RotatorError(IDENTIFIER_REFUSAL);
+}
+
 export const coinpayApiKeyRotator: ProviderRotator = {
   id: "coinpay-api-key",
   title: "CoinPay business API key",
   overlap: true,
   async preflight(ctx) {
+    if (isIdentifier(ctx.key)) return IDENTIFIER_REFUSAL;
     const s = await coinpaySession(ctx);
     if ("error" in s) return s.error === NO_SESSION ? `${NO_SESSION} (owner of the business)` : s.error;
     return null;
   },
   async mint(ctx) {
+    refuseIdentifier(ctx);
     await requireSession(ctx);
     const base = coinpayBase(ctx);
     const r = await call(ctx, `${base}/api/businesses`, { method: "GET", token: ctx.oldValue });
@@ -389,12 +402,14 @@ export const coinpayWebhookSecretRotator: ProviderRotator = {
   title: "CoinPay webhook secret",
   overlap: false,
   async preflight(ctx) {
+    if (isIdentifier(ctx.key)) return IDENTIFIER_REFUSAL;
     const s = await coinpaySession(ctx);
     if ("error" in s) return s.error;
     if (!findApiKey(ctx)) return "no CoinPay API key in the same vault to find the business with";
     return null;
   },
   async mint(ctx) {
+    refuseIdentifier(ctx);
     const apiKey = findApiKey(ctx);
     if (!apiKey) throw new RotatorError("needs the vault's CoinPay API key to find the business with");
     await requireSession(ctx);

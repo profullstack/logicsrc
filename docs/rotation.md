@@ -65,11 +65,19 @@ new-value-command | logicsrc teams rotate-keys <team> <project> <env> --key NAME
 | `command` | your command prints the new value on stdout | yes, with `--approve` |
 | `manual` | a person or agent follows the steps | no |
 | `not-secret` | nothing: public config, dropped from the plan | n/a |
+| `identifier` | nothing: an OAuth client id (`*_CLIENT_ID`) is registered at the provider, not a secret | never |
 
 Each value can carry its own instructions in an encrypted companion entry,
 `__ROTATE__<KEY>`, set with `logicsrc teams rotation-set`. Entries override the
-built-in catalog, with one exception: an entry can never make a wallet,
-signing or banned-provider key automatic.
+built-in catalog, with two exceptions: an entry can never make a wallet,
+signing or banned-provider key automatic, and an OAuth client id
+(`COINPAY_CLIENT_ID`, `*_OAUTH_CLIENT_ID`, any `*_CLIENT_ID`) is never rotated
+at all. A new client id is not a new credential, it is an unregistered client
+(`invalid_client`); only the client secret rotates. `rotation-set` refuses an
+automatic method for one, the plan reports a stale entry that claims one rotates,
+the CoinPay rotators refuse it, and a rotation never writes into a client id that
+happens to hold the rotated value under another name (it is named in the result
+so the wrong value can be fixed by hand).
 
 Specs can also say `disruptive` (what users notice, such as everyone being
 signed out), `never` (never automated), `owner` (`agent` or the account

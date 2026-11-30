@@ -26,6 +26,7 @@ import {
   type PlannedRotation,
   type RotationSpec
 } from "./rotation-catalog.js";
+import { identifierSpec, isIdentifier } from "./rotation-catalog.js";
 import { ROTATORS, defaultRun, rewriteUrls, type Minted, type ProviderRotator, type RotatorContext } from "./rotators.js";
 import { DesktopError, desktopHost, desktopReport, desktopRotator, type DesktopExec, type DesktopSession } from "./desktop-rotator.js";
 import { DESKTOP_RECIPES } from "./desktop-recipes.js";
@@ -137,6 +138,20 @@ function siblings(team: Loaded, fingerprint: string): Array<{ vault: VaultState;
   );
 }
 
+/**
+ * Where a rotation of `key` writes: every vault:key holding the value, except
+ * OAuth client ids under another name. A client id that holds a secret's value
+ * is a misconfiguration; overwriting it with a freshly minted key (and then
+ * recording the rotator's state under the client id's name) is how
+ * COINPAY_CLIENT_ID came to be "auto-rotated" by the CoinPay API key rotator.
+ * The plan's own key comes first, so rotator state lands on that key.
+ */
+export function rotationTargets<T extends { key: string }>(all: T[], key: string): { targets: T[]; skipped: T[] } {
+  const skipped = all.filter((t) => t.key !== key && isIdentifier(t.key));
+  const targets = all.filter((t) => !skipped.includes(t));
+  return { targets: [...targets.filter((t) => t.key === key), ...targets.filter((t) => t.key !== key)], skipped };
+}
+
 // ---- plan ------------------------------------------------------------------
 
 export async function teamsRotationAction(slug: string, filter: RotationFilter, options: { format: OutputFormat }): Promise<void> {
@@ -203,8 +218,18 @@ export function specFromOptions(options: RotationSetOptions): RotationSpec {
   );
 }
 
+/** OAuth client ids only take instructions that rotate nothing. */
+export function checkSpecForKey(key: string, spec: RotationSpec): RotationSpec {
+  if (!isIdentifier(key)) return spec;
+  if (spec.method === "identifier" || spec.method === "not-secret") return { ...identifierSpec(), ...spec, method: "identifier", never: true };
+  if (spec.method === "manual") return { ...spec, never: true };
+  throw new Error(
+    `${key} is an OAuth client id: an identifier registered at the provider, not a secret. It cannot rotate by method ${spec.method} (a new value is an unregistered client). Use --method identifier, and rotate the client secret instead.`
+  );
+}
+
 export async function teamsRotationSetAction(slug: string, project: string, env: string, key: string, options: RotationSetOptions): Promise<void> {
-  const spec = specFromOptions(options);
+  const spec = checkSpecForKey(key, specFromOptions(options));
   const team = await loadTeam(slug);
   const name = vaultName(project, env);
   const v = team.vaults.find((x) => x.name === name);
@@ -491,12 +516,16 @@ async function vaultValues(team: Loaded, v: VaultState): Promise<Record<string, 
 async function rotateTwoPhase(
   team: Loaded,
   p: PlannedRotation,
-  targets: Array<{ vault: VaultState; key: string }>,
+  targetsIn: Array<{ vault: VaultState; key: string }>,
   base: RotationResult,
   options: RotateKeysOptions,
   deps: Required<Pick<RotateDeps, "ops" | "fetch" | "now" | "env">> & { strayText: () => string[]; rotatorFor: (spec: RotationSpec) => ProviderRotator | undefined }
 ): Promise<RotationResult> {
   const spec = p.spec!;
+  let targets = targetsIn;
+  if (isIdentifier(p.key)) return { ...base, status: "skipped", error: "an OAuth client id is an identifier, not a secret: never rotated" };
+  targets = rotationTargets(targets, p.key).targets;
+  if (!targets.length) return { ...base, status: "skipped", error: "nothing to write" };
   const first = targets[0]!;
   const oldValue = await readValue(team, first.vault, first.key);
   const firstValues = await vaultValues(team, first.vault);
@@ -666,8 +695,15 @@ export async function teamsRotateKeysAction(slug: string, filter: RotationFilter
       disruptive: spec?.disruptive,
       note: spec?.note
     };
-    const targets = siblings(team, p.fingerprint);
+    const { targets, skipped } = rotationTargets(siblings(team, p.fingerprint), p.key);
     base.vaults = targets.map((t) => `${t.vault.name}:${t.key}`);
+    const skippedNote = skipped.length ? `not written (OAuth client ids holding this value; fix them by hand): ${skipped.map((t) => `${t.vault.name}:${t.key}`).join(", ")}` : "";
+    const withSkipped = (r: RotationResult): RotationResult => (skippedNote && !r.note?.includes(skippedNote) ? { ...r, note: [r.note, skippedNote].filter(Boolean).join("; ") } : r);
+    if (skippedNote) base.note = [base.note, skippedNote].filter(Boolean).join("; ");
+    if (isIdentifier(p.key) && stdinValue === undefined) {
+      results.push({ ...base, status: "skipped", error: "an OAuth client id is an identifier, not a secret: never rotated" });
+      continue;
+    }
     if (stdinValue === undefined && !p.automatic) {
       const todo: RotationResult = { ...base, status: "todo", steps: spec?.steps ?? ["No instructions: add some with logicsrc teams rotation-set."] };
       // Report-only desktop keys: with --approve and a desktop host, an agent looks the key up (changes nothing).
@@ -704,7 +740,7 @@ export async function teamsRotateKeysAction(slug: string, filter: RotationFilter
     }
     try {
       if (stdinValue === undefined && (spec?.method === "random" || spec?.method === "provider" || spec?.method === "desktop")) {
-        const r = await rotateTwoPhase(team, p, targets, base, options, deps);
+        const r = withSkipped(await rotateTwoPhase(team, p, targets, base, options, deps));
         if (r.status === "rotated" || r.status === "rolled-back") live++;
         if (r.status === "rotated") r.apps = await resealAppGrants(team, p.fingerprint);
         results.push(r);

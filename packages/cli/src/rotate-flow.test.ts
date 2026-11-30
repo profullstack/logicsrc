@@ -211,4 +211,34 @@ describe("rotate-keys two-phase flow", () => {
     expect(readFileSync(join(root, "a.com", "app.env"), "utf8")).toBe("RESEND_API_KEY=re_old_xxxxxxxxxxxxxxxx\n");
     process.exitCode = 0;
   });
+
+  it("never writes a rotated key into an OAuth client id holding the same value, nor its rotator state", async () => {
+    const SAME = "re_old_xxxxxxxxxxxxxxxx";
+    const team = await makeTeam({ "a--prod": { COINPAY_CLIENT_ID: SAME }, "b--prod": { RESEND_API_KEY: SAME } });
+    const fetch = (async (_url: any, init: any = {}) =>
+      (init.method ?? "GET") === "POST"
+        ? new Response(JSON.stringify({ id: "new-id", token: "re_new_yyyyyyyyyyyyyyyy" }), { status: 201 })
+        : new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof globalThis.fetch;
+    const [r] = await teamsRotateKeysAction("t", { keys: ["RESEND_API_KEY"] }, { ...quiet, approve: true }, { ops: ops(), fetch, strayText: () => [], env: {} });
+    expect(r!.status).toBe("rotated");
+    expect(r!.written).toEqual(["b--prod:RESEND_API_KEY"]);
+    expect(r!.note).toMatch(/a--prod:COINPAY_CLIENT_ID/);
+    expect(await team.read("b--prod", "RESEND_API_KEY")).toBe("re_new_yyyyyyyyyyyyyyyy");
+    expect(await team.read("a--prod", "COINPAY_CLIENT_ID")).toBe(SAME);
+    expect(await team.read("a--prod", "__ROTATE__COINPAY_CLIENT_ID")).toBeUndefined();
+    expect(JSON.parse((await team.read("b--prod", "__ROTATE__RESEND_API_KEY"))!).state).toEqual({ keyId: "new-id" });
+  });
+
+  it("a client id with a stale provider entry is skipped, never minted", async () => {
+    const team = await makeTeam({
+      "c--prod": { COINPAY_CLIENT_ID: "cp_live_0123456789abcdef", __ROTATE__COINPAY_CLIENT_ID: JSON.stringify({ method: "provider", provider: "coinpay-api-key" }) }
+    });
+    const calls: string[] = [];
+    const fetch = (async (url: any) => (calls.push(String(url)), new Response("{}", { status: 200 }))) as typeof globalThis.fetch;
+    const [r] = await teamsRotateKeysAction("t", { keys: ["COINPAY_CLIENT_ID"] }, { ...quiet, approve: true }, { ops: ops(), fetch, strayText: () => [], env: { COINPAY_ROTATE_TOKEN: "s" } });
+    expect(r!.method).toBe("identifier");
+    expect(r!.status).toBe("skipped");
+    expect(calls).toEqual([]);
+    expect(await team.read("c--prod", "COINPAY_CLIENT_ID")).toBe("cp_live_0123456789abcdef");
+  });
 });

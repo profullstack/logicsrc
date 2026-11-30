@@ -918,7 +918,7 @@ teams
   .argument("<project>", "Project name")
   .argument("<env>", "Environment name")
   .argument("<key>", "Secret name the instructions are for")
-  .option("--method <method>", "random, ssh-keygen, command, or manual")
+  .option("--method <method>", "random, ssh-keygen, command, manual, or identifier (OAuth client ids: never rotated)")
   .option("--json <spec>", "the whole spec as JSON instead of flags")
   .option("--format <alphabet>", "random: hex, base64, base64url, alnum (default: like the old value)")
   .option("--length <n>", "random: length in characters (default: like the old value, min 32)")
