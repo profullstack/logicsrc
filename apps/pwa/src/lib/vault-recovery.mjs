@@ -394,7 +394,7 @@ export async function startRecovery(user, ctx = {}, now = Date.now()) {
     `Someone (hopefully you) is recovering your LogicSRC personal vault through email recovery.\n\n` +
       `One-time code: ${code}\n\nIt expires in 15 minutes and works once.\n\n` +
       `If this was not you, someone can sign in to your LogicSRC account: change your password now, and turn email recovery off (Settings, or \`logicsrc vault recovery disable\`). ` +
-      `Without the recovery code from your enrollment email they still cannot open the vault.`,
+      `They also need the recovery code from your enrollment email, so if anyone else can read this mailbox, secure your email account first.`,
   );
   if (!sent) {
     await run(`UPDATE vault_recovery_codes SET used_at = ? WHERE id = ?`, [now, codeId]);

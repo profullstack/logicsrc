@@ -149,11 +149,14 @@ What this does and does not hold against, stated plainly:
   open that vault. Enrollment hands U to the server in transit so it can be
   mailed, and a claim hands S back out; code running on the server at that
   moment sees what it needs.
-- **The person's mailbox together with a live server compromise, or the
-  mailbox together with their LogicSRC sign-in:** can open the vault. The
-  mailbox holds U and receives the one-time code; the account (or the server)
-  supplies S. This is the reason the feature is opt-in: it moves part of the
-  vault's safety onto the security of an email account.
+- **Whoever controls the person's mailbox can open the vault.** The mailbox
+  holds U and receives the one-time code, and the LogicSRC account password
+  can itself be reset by email, so the mailbox alone is enough to sign in, claim
+  S and recombine E. The only defences are the notice emails (a claim and every
+  account-password reset are mailed, and the owner may see them first) and
+  disabling recovery. This is the reason the feature is opt-in: it moves the
+  vault's safety onto the security of an email account. Enable it only on an
+  email account with its own strong password and second factor.
 - **The account operator** can see that a person enrolled, when, and when they
   recovered; never the contents.
 
