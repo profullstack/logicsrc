@@ -36,9 +36,13 @@ export function isoTime(value: unknown): string {
  *               provider-issued keys without a rotator, wallet seeds,
  *               encryption keys that protect stored data.
  *   not-secret  public config that happens to look like a secret (URLs,
- *               client ids, publishable keys). Dropped from the plan.
+ *               publishable keys). Dropped from the plan.
+ *   identifier  an OAuth client id (COINPAY_CLIENT_ID, *_OAUTH_CLIENT_ID): a
+ *               name registered at the provider, not a secret. A new value is
+ *               not a credential, it is an unknown client (invalid_client), so
+ *               nothing ever rotates one, whatever its __ROTATE__ entry says.
  */
-export type RotationMethod = "random" | "ssh-keygen" | "command" | "provider" | "desktop" | "manual" | "not-secret";
+export type RotationMethod = "random" | "ssh-keygen" | "command" | "provider" | "desktop" | "manual" | "not-secret" | "identifier";
 export type RandomFormat = "hex" | "base64" | "base64url" | "alnum";
 /** Who has to do a manual rotation: an agent with dashboard/CLI access, or Anthony (money, signing ceremonies, his logins). */
 export type RotationOwner = "agent" | "anthony";
@@ -87,7 +91,33 @@ export function rotationEntryName(key: string): string {
   return `${ROTATE_PREFIX}${key}`;
 }
 
-const METHODS: readonly RotationMethod[] = ["random", "ssh-keygen", "command", "provider", "desktop", "manual", "not-secret"];
+const METHODS: readonly RotationMethod[] = ["random", "ssh-keygen", "command", "provider", "desktop", "manual", "not-secret", "identifier"];
+
+/**
+ * OAuth client ids: identifiers registered at the provider (CoinPay's
+ * oauth_clients, Google, GitHub), sent in the clear on every authorize URL.
+ * Minting a new one does not rotate anything, it breaks sign-in with
+ * `invalid_client` (c0upons, 2026-11-22). Only the client SECRET rotates.
+ */
+export function isIdentifier(key: string): boolean {
+  return /(^|_)CLIENT_ID$/.test(baseKeyName(key));
+}
+
+/** The spec every identifier gets: never automatic, and the reason. */
+export function identifierSpec(extraNote?: string): RotationSpec {
+  return {
+    method: "identifier",
+    never: true,
+    family: "oauth-client",
+    note:
+      "an OAuth client id is an identifier registered at the provider, not a secret: a new value is an unregistered client (invalid_client). Rotate the client secret instead." +
+      (extraNote ? ` ${extraNote}` : ""),
+    steps: [
+      "Nothing to rotate. If it must change, register a new OAuth client at the provider (same redirect URIs), then store its id and secret together.",
+      "To fix a wrong value: copy the registered client_id (match the app's redirect URI host) into the vault and redeploy the app."
+    ]
+  };
+}
 const FORMATS: readonly RandomFormat[] = ["hex", "base64", "base64url", "alnum"];
 
 /** Parse and validate a stored spec. Throws with a message naming the problem. */
@@ -449,6 +479,7 @@ export function isNotSecret(key: string): boolean {
 
 export function catalogSpec(key: string): RotationSpec | null {
   const name = baseKeyName(key);
+  if (isIdentifier(name)) return identifierSpec();
   if (isNotSecret(name)) return { method: "not-secret", note: "public or plain config" };
   if (CREDENTIAL_URL.test(name)) {
     return {
@@ -469,7 +500,7 @@ export function catalogSpec(key: string): RotationSpec | null {
 
 /** Automatic = we can produce the new value without a person. */
 export function isAutomatic(spec: RotationSpec | null): boolean {
-  if (!spec || spec.never) return false;
+  if (!spec || spec.never || spec.method === "identifier") return false;
   if (spec.method === "desktop") return Boolean(spec.recipe && DESKTOP_RECIPES[spec.recipe] && DESKTOP_RECIPES[spec.recipe]!.mode !== "report");
   return spec.method === "random" || spec.method === "ssh-keygen" || spec.method === "command" || spec.method === "provider";
 }
@@ -533,6 +564,8 @@ export function planRotations(rows: PlanInput[], entrySpecs: Map<string, Rotatio
     if (isRotationEntry(r.key) || r.key.startsWith(ARCHIVE_PREFIX) || r.fingerprint === EMPTY_FINGERPRINT) continue;
     const entry = entrySpecs.get(`${r.vault}\u0000${r.key}`);
     if (entry?.method === "not-secret") continue;
+    // An identifier is planned only to show (and correct) a stale entry that claims it rotates.
+    if (isIdentifier(r.key) && (!entry || entry.method === "identifier")) continue;
     if (!entry && isNotSecret(r.key)) continue;
     // Config with no instructions is not a secret to rotate; an explicit entry overrides.
     if (!entry && !looksSecret(r.key) && !catalogSpec(r.key)) continue;
@@ -545,8 +578,14 @@ export function planRotations(rows: PlanInput[], entrySpecs: Map<string, Rotatio
     // An entry spec in any vault holding this value applies to all of them.
     const fromEntry = members.map((m) => entrySpecs.get(`${m.vault}\u0000${m.key}`)).find(Boolean) ?? null;
     const fromCatalog = catalogSpec(first.key);
-    // An entry can add steps, but it cannot make a never-automated key (wallet, signing, Stripe) automatic.
-    const spec = fromEntry && fromCatalog?.never ? { ...fromEntry, never: true, owner: fromCatalog.owner, family: fromEntry.family ?? fromCatalog.family } : fromEntry ?? fromCatalog;
+    // An entry can add steps, but it cannot make a never-automated key (wallet, signing, Stripe) automatic,
+    // and an OAuth client id is never rotated at all: its entry is reported as stale.
+    const spec =
+      fromEntry && isIdentifier(first.key)
+        ? identifierSpec(`Its __ROTATE__ entry says method ${fromEntry.method}${fromEntry.provider ? ` (${fromEntry.provider})` : ""} and is ignored: reset it with logicsrc teams rotation-set <team> <project> <env> ${first.key} --method identifier.`)
+        : fromEntry && fromCatalog?.never
+          ? { ...fromEntry, never: true, owner: fromCatalog.owner, family: fromEntry.family ?? fromCatalog.family }
+          : fromEntry ?? fromCatalog;
     out.push({
       key: first.key,
       vaults: members.map((m) => m.vault).sort(),

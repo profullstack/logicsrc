@@ -340,3 +340,18 @@ describe("postgres-role", () => {
     expect(rewriteUrls({ A: "postgres://u:old@h/d", B: "postgres://u:other@h/d", C: "plain" }, "old", "n w")).toEqual({ A: "postgres://u:n%20w@h/d" });
   });
 });
+
+describe("CoinPay rotators never touch OAuth client ids", () => {
+  it("refuses COINPAY_CLIENT_ID in preflight and mint without calling CoinPay", async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body: { businesses: [] } }));
+    const env = { COINPAY_ROTATE_TOKEN: "session" };
+    for (const key of ["COINPAY_CLIENT_ID", "COINPAY_OAUTH_CLIENT_ID", "C0UPONS_COINPAY_CLIENT_ID"]) {
+      const c = ctx({ key, oldValue: "cp_live_0123456789abcdef", fetch, env, vaultValues: { COINPAY_API_KEY: "cp_live_x" } });
+      expect(await coinpayApiKeyRotator.preflight(c)).toMatch(/OAuth client id/);
+      await expect(coinpayApiKeyRotator.mint(c)).rejects.toThrow(/OAuth client id/);
+      expect(await coinpayWebhookSecretRotator.preflight(c)).toMatch(/OAuth client id/);
+      await expect(coinpayWebhookSecretRotator.mint(c)).rejects.toThrow(/OAuth client id/);
+    }
+    expect(calls).toEqual([]);
+  });
+});
