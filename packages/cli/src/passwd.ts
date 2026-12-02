@@ -103,7 +103,7 @@ export async function changeAllPasswords(opts: { resetKeyring?: boolean; noSync?
   const result: PasswdResult = { vault: "missing", keyring: "missing", keyringSynced: false };
   if (vaultMeta && opened) {
     vault.writeMeta(await rewrapUserKey(vaultMeta, opened.userKey, password));
-    vault.appendAudit(auditEvent({ action: "vault.password_changed", namespace: vaultMeta.namespace }));
+    vault.appendAudit(auditEvent({ action: "vault.rekey", namespace: vaultMeta.namespace }));
     result.vault = "changed";
   }
   if (keyringMeta && keyringKey) {
