@@ -81,12 +81,14 @@ describe("logicsrc passwd", () => {
 
   it("--reset-keyring starts a fresh keyring under the new password and returns its recovery key", async () => {
     await seed("vault pw", "lost");
+    keyring.writeSync({ cloud: true });
     const r = await changeAllPasswords(
       { noSync: true, resetKeyring: true },
       { vault, keyring, ask: answers("vault pw"), askNew: async () => "new", say: () => {} }
     );
     expect(r.keyring).toBe("created");
     expect(r.keyringRecoveryKey).toBeTruthy();
+    expect(keyring.readSync().cloud).toBe(true);
     await expect(unlockKeyring(keyring.readMeta()!, { passphrase: "new" })).resolves.toBeInstanceOf(Uint8Array);
   }, 60_000);
 });
