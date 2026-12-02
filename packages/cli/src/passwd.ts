@@ -110,9 +110,13 @@ export async function changeAllPasswords(opts: { resetKeyring?: boolean; noSync?
     keyring.writeMeta(await rewrapUserKey(keyringMeta, keyringKey, password));
     result.keyring = "changed";
   } else if (opts.resetKeyring || !keyringMeta) {
+    // backup() moves the whole dir away, sync.json included: keep the cloud
+    // setting, or the fresh keyring never replaces the account's copy.
+    const cloud = keyringMeta ? keyring.readSync().cloud : false;
     if (keyringMeta) keyring.backup();
     const created = await createKeyring(password);
     keyring.writeMeta(created.meta);
+    keyring.writeSync({ ...keyring.readSync(), cloud });
     result.keyring = "created";
     result.keyringRecoveryKey = created.recoveryKey;
   }
