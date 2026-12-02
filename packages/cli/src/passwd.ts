@@ -80,7 +80,9 @@ export async function changeAllPasswords(opts: { resetKeyring?: boolean; noSync?
   const vault = deps.vault ?? createVaultStore();
   const keyring = deps.keyring ?? new KeyringStore();
   const ask = deps.ask ?? ((l: string) => promptSecret(l));
-  const askNew = deps.askNew ?? ((l: string, r: string) => promptNewSecret(l, r));
+  // LOGICSRC_NEW_PASSWORD lets one script ask once and reuse the answer (for an SSH key too).
+  const askNew =
+    deps.askNew ?? (async (l: string, r: string) => process.env.LOGICSRC_NEW_PASSWORD || promptNewSecret(l, r));
   const say = deps.say ?? ((line: string) => console.error(line));
   const remoteFor = deps.remote ?? accountKeyringRemote;
 
