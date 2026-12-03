@@ -287,7 +287,38 @@ export function parseEnrollment(body) {
   return { escrowBlob: body.escrowBlob, escrowIv: body.escrowIv, serverShare, userShare, vaultCreatedAt: createdAt };
 }
 
-export function enrollmentEmail(code) {
+/** A recovery that finished in the last half hour: this enrollment is the automatic re-arm after it. */
+const REARM_WINDOW_MS = 30 * 60 * 1000;
+
+async function followsRecovery(userId, now) {
+  const last = await get(`SELECT action, created_at FROM vault_recovery_audit WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`, [userId]).catch(() => null);
+  return Boolean(last && last.action === "claim" && now - Number(last.created_at) <= REARM_WINDOW_MS);
+}
+
+/**
+ * The mail that carries U. After a recovery the same mail read as "run recover
+ * --email", and people ran it again, and got another: so the re-arm says the
+ * recovery is finished and there is nothing to do.
+ */
+export function enrollmentEmail(code, { afterRecovery = false } = {}) {
+  if (afterRecovery) {
+    return {
+      subject: "Your LogicSRC vault email-recovery code was replaced — recovery complete, nothing to do",
+      text:
+        "Your LogicSRC personal vault was just recovered by email and has a new master password. " +
+        "You are done: there is nothing to run now.\n\n" +
+        "Using a recovery code spends it, so here is the replacement, for the next time you ever need it:\n\n" +
+        `    ${code}\n\n` +
+        "Keep this email and delete the older recovery-code emails: those codes no longer work.\n\n" +
+        "Only if you lose your master password again, run `logicsrc passwd --email` (or `logicsrc vault recover --email`) " +
+        "and type this code when it asks.\n\n" +
+        "LogicSRC does not store this code. It is one half of the key to your vault: the other half is on our " +
+        "server, and neither half opens anything alone. Someone who has this email AND can sign in to your " +
+        "LogicSRC account could recover your vault, so keep this mailbox secure.\n\n" +
+        "If you did not just recover your vault, someone else did: sign in, turn email recovery off (Settings, or " +
+        "`logicsrc vault recovery disable`), change your password and secure this mailbox.",
+    };
+  }
   return {
     subject: "Your LogicSRC vault email-recovery code — keep this email",
     text:
@@ -320,7 +351,7 @@ export async function enroll(user, parsed, ctx = {}, now = Date.now()) {
   );
   let sent = false;
   try {
-    const mail = enrollmentEmail(renderRecoveryCode(parsed.userShare));
+    const mail = enrollmentEmail(renderRecoveryCode(parsed.userShare), { afterRecovery: await followsRecovery(user.id, now) });
     sent = await sendMail(user.email, mail.subject, mail.text);
   } finally {
     parsed.userShare.fill(0);

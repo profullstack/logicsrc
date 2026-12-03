@@ -360,3 +360,23 @@ test("the Settings card: a Buy button before the purchase, the CLI hint after, a
   assert.match(on, /action="\/settings\/vault-recovery\/disable"/);
   assert.match(on, /u\*\*\*@example\.com/);
 });
+
+test("the re-arm after a recovery says it is finished, so nobody recovers again because of the email", async () => {
+  const after = vr.enrollmentEmail("AAAAA-BBBBB", { afterRecovery: true });
+  assert.match(after.subject, /^Your LogicSRC vault email-recovery code was replaced/);
+  assert.match(after.text, /You are done: there is nothing to run now\./);
+  assert.match(after.text, /AAAAA-BBBBB/);
+  const first = vr.enrollmentEmail("AAAAA-BBBBB");
+  assert.equal(first.subject, "Your LogicSRC vault email-recovery code — keep this email");
+  assert.doesNotMatch(first.text, /You are done/);
+});
+
+test("an enroll right after a claim sends the finished wording; a later one sends the ordinary one", async () => {
+  await vr.audit("u_a", "claim");
+  assert.equal((await call(keys.u_a, "POST", "/api/opencreds/recovery/enroll", await enrollPayload())).status, 201);
+  assert.match(mail.at(-1).subject, /was replaced — recovery complete, nothing to do$/);
+  assert.ok(codeIn(mail.at(-1).text), "the replacement code is in the email");
+  // The enroll itself is now the latest event, so the next enroll is an ordinary one.
+  assert.equal((await call(keys.u_a, "POST", "/api/opencreds/recovery/enroll", await enrollPayload())).status, 201);
+  assert.equal(mail.at(-1).subject, "Your LogicSRC vault email-recovery code — keep this email");
+});

@@ -566,7 +566,8 @@ export function registerCredsCommands(parent: Command, options: RegisterOptions 
     if (result.reenrolled) {
       process.stdout.write(
         `Email recovery is re-armed: a NEW recovery code was emailed to ${result.reenrolledEmail}. ` +
-          "The code you just used no longer works.\n",
+          "The code you just used no longer works.\n" +
+          "You are done. That email is only the replacement code to keep: it does not ask you to recover again.\n",
       );
       return;
     }
