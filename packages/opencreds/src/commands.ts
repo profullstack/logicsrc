@@ -537,9 +537,6 @@ export function registerCredsCommands(parent: Command, options: RegisterOptions 
 
   async function recoverByEmail(store: VaultStore, client: EmailRecoveryClient): Promise<void> {
     requireMeta(store);
-    process.stderr.write(
-      'Email recovery needs the recovery code from the "Your LogicSRC vault email-recovery code" email.\n',
-    );
     let result: EmailRecoveryResult;
     try {
       result = await runEmailRecovery({
@@ -615,6 +612,15 @@ vault stays zero-knowledge. See docs/opencreds/security.md for the trade-off.`))
           `  Enrolled    ${status.enrolled ? `yes, since ${status.enrolledAt ?? "?"}` : `no${status.purchased ? ` (\`${cli} recovery enable\`)` : ""}`}\n`,
         );
         if (status.email) process.stdout.write(`  Email       ${status.email}\n`);
+        if (status.enrolled) {
+          const m = status.stepupMethods;
+          const have = [m?.passkey ? "passkey" : "", m?.coinpay ? "CoinPay" : ""].filter(Boolean).join(" or ");
+          process.stdout.write(
+            status.assisted
+              ? `  Second proof  a ${have || "passkey or CoinPay"} sign-in in the browser (assisted recovery: the server can open this vault)\n`
+              : `  Second proof  the recovery code in the enrollment email${have ? ` (or switch to ${have}: \`${cli} recovery enable --assisted\`)` : ""}\n`,
+          );
+        }
       });
     });
 
@@ -637,7 +643,11 @@ vault stays zero-knowledge. See docs/opencreds/security.md for the trade-off.`))
   recovery
     .command("enable")
     .description("enroll this vault in email recovery; running it again re-keys and emails a new code")
-    .action(async function (this: Command) {
+    .option(
+      "--assisted",
+      "no old email needed: recover with the emailed one-time code plus a passkey or CoinPay sign-in. The server then keeps both halves of the recovery key and is able to open this vault",
+    )
+    .action(async function (this: Command, opts: { assisted?: boolean }) {
       await run(async () => {
         const store = storeFor(this);
         const client = recoveryClient(store);
@@ -652,12 +662,29 @@ vault stays zero-knowledge. See docs/opencreds/security.md for the trade-off.`))
           );
         }
         const userKey = await unlock(store);
-        let result: { enrolled: boolean; email: string };
+        if (opts.assisted && status.stepupMethods && !status.stepupMethods.passkey && !status.stepupMethods.coinpay) {
+          fail(
+            "Assisted recovery confirms with a passkey or a connected CoinPay account, and this account has neither. " +
+              "Add a passkey or sign in with CoinPay on the account's Settings page, then run this again.",
+            EXIT.USAGE,
+          );
+        }
+        let result: { enrolled: boolean; email: string; assisted?: boolean };
         try {
-          result = await enrollEmailRecovery(client, meta, userKey);
+          result = await enrollEmailRecovery(client, meta, userKey, { assisted: Boolean(opts.assisted) });
         } catch (err) {
           const e = err as EmailRecoveryError;
           fail(`${e.message}${e.checkoutUrl ? `\n\n  ${e.checkoutUrl}\n` : ""}`, EXIT.USAGE);
+        }
+        if (opts.assisted) {
+          process.stdout.write(
+            "Assisted recovery is on. To get back in you need two things: the one-time code we email at that moment, " +
+              "and a passkey or CoinPay sign-in in the browser. No old email is needed.\n" +
+              "The trade: the server now keeps both halves of your recovery key (sealed) and is able to open this vault. " +
+              `Go back to the stricter setup any time with \`${cli} recovery enable\`.\n` +
+              (status.enrolled ? "The previous recovery code no longer works.\n" : ""),
+          );
+          return;
         }
         process.stdout.write(
           `Email recovery is on. Your recovery code was emailed to ${result.email}.\n` +

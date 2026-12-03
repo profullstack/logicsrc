@@ -58,6 +58,7 @@ why it is instant on a vault of any size.
 logicsrc vault recovery status [--json]   # enrolled? since? email (masked)? purchased?
 logicsrc vault recovery buy               # CoinPay checkout link ($5, lifetime)
 logicsrc vault recovery enable            # enroll; emails a recovery code to keep
+logicsrc vault recovery enable --assisted # no old email needed: one-time code + passkey or CoinPay sign-in (custodial, see security.md)
 logicsrc vault recovery disable           # server deletes its escrow share and blob
 logicsrc vault recover --email            # recovery code + fresh one-time code, then a new password
 logicsrc passwd --email                   # the same two codes, then ONE new password for the vault and the SSH keyring

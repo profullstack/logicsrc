@@ -193,6 +193,7 @@ export {
   parseRecoveryCode,
   prepareEnrollment,
   recoverUserKeyByEmail,
+  obtainUserKeyByEmail,
   runEmailRecovery,
   sealEscrow,
   splitEscrowKey,
@@ -201,6 +202,7 @@ export {
   type EmailRecoveryPrompts,
   type EmailRecoveryResult,
   type EmailRecoveryStatus,
+  type RecoveryStepup,
   type EscrowEnrollment,
   type EscrowMaterial,
 } from "./email-recovery.js";
