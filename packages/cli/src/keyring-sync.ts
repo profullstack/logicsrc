@@ -26,11 +26,41 @@ export interface KeyringSyncReport {
   deleted: string[];
   createdRemote: boolean;
   adoptedRemote: boolean;
+  /** The account's copy was the same keyring under a newer password (`logicsrc passwd` elsewhere); its wrap was taken. */
+  adoptedPassword?: boolean;
+  /** The account's copy was a newer keyring holding every key this one had (a reset elsewhere); it replaced this one. */
+  adoptedReset?: boolean;
   backup?: string;
 }
 
 const stamp = (e: KeyringEntry): number => Math.max(Date.parse(e.updatedAt) || 0, e.deletedAt ? Date.parse(e.deletedAt) || 0 : 0);
 const sameKeyring = (a: VaultMeta, b: VaultMeta): boolean => a.kdfSalt === b.kdfSalt && a.protectedUserKey === b.protectedUserKey;
+
+const when = (iso: string | undefined): number => Date.parse(iso ?? "") || 0;
+
+/**
+ * A password change or reset on another machine (`logicsrc passwd`, `passwd --email`)
+ * must reach this one without a flag, or "one password" is true on one machine only.
+ * Two cases are safe to take from the account unasked:
+ *  - "password": the same keyring (same createdAt), re-wrapped later. Same user key, same entries.
+ *  - "reset": a keyring created later that already holds every key this one has, so nothing
+ *    is lost by setting this one aside (it is still backed up).
+ * Anything else stays a question for a person.
+ */
+export function accountSupersedes(
+  local: VaultMeta,
+  remote: VaultMeta,
+  localEntries: KeyringEntry[],
+  remoteEntries: KeyringEntry[]
+): "password" | "reset" | undefined {
+  if (local.createdAt && local.createdAt === remote.createdAt) {
+    return when(remote.updatedAt) > when(local.updatedAt) ? "password" : undefined;
+  }
+  if (when(remote.createdAt) <= when(local.createdAt)) return undefined;
+  const held = new Set(remoteEntries.filter((e) => !e.deletedAt && e.envelope).map((e) => e.fingerprint));
+  const live = localEntries.filter((e) => !e.deletedAt && e.envelope);
+  return live.every((e) => e.fingerprint && held.has(e.fingerprint)) ? "reset" : undefined;
+}
 
 export async function syncKeyring(
   store: KeyringStore,
@@ -52,6 +82,14 @@ export async function syncKeyring(
       await remote.wipe();
       remoteMeta = null;
       remoteEntries = [];
+    } else if (accountSupersedes(localMeta, remoteMeta, store.allEntries(), remoteEntries) === "password") {
+      store.writeMeta(remoteMeta);
+      localMeta = remoteMeta;
+      report.adoptedPassword = true;
+    } else if (accountSupersedes(localMeta, remoteMeta, store.allEntries(), remoteEntries) === "reset") {
+      report.backup = store.backup();
+      localMeta = undefined;
+      report.adoptedReset = true;
     } else {
       throw new KeyringDivergedError(
         `This machine's keyring and the one in your account (${remote.label}) are different keyrings (different passphrase/salt). ` +
@@ -96,7 +134,8 @@ export async function syncKeyring(
 
 export function describeKeyringSync(r: KeyringSyncReport, label: string): string {
   const parts = [
-    r.adoptedRemote ? "took the account's keyring" : "",
+    r.adoptedPassword ? "took the new password set on another machine" : "",
+    r.adoptedReset ? "took the keyring that was reset on another machine" : r.adoptedRemote ? "took the account's keyring" : "",
     r.createdRemote ? "created the account copy" : "",
     r.pushed.length ? `pushed ${r.pushed.length} (${r.pushed.join(", ")})` : "",
     r.pulled.length ? `pulled ${r.pulled.length} (${r.pulled.join(", ")})` : "",
