@@ -488,3 +488,24 @@ test("assisted: the confirmation page shows for a live link, is gone for a dead 
   await vr.approveStepup(stepup.id, user.id, "coinpay");
   assert.match(await (await realFetch(`${base}/recover/confirm/${stepup.id}`)).text(), /Go back to your terminal/);
 });
+
+test("the Settings card offers a way to add the second proof, and shows what the account has", async () => {
+  const { vaultRecoveryCard } = await import("../src/routes/vault-recovery.mjs");
+  const card = await vaultRecoveryCard({ user: { id: "u_a", email: "u_a@example.com" }, query: {}, csrfToken: "t" });
+  assert.match(card, /id="passkey-add"/);
+  assert.match(card, /no passkey/);
+  assert.match(card, /\/passkey-add\.js/);
+  const added = await vaultRecoveryCard({ user: { id: "u_a", email: "u_a@example.com" }, query: { passkey: "added" }, csrfToken: "t" });
+  assert.match(added, /Passkey added\./);
+  // An error handed back by the CoinPay round trip is shown escaped.
+  const bad = await vaultRecoveryCard({ user: { id: "u_a", email: "u_a@example.com" }, query: { coinpay_err: "<b>x</b>" }, csrfToken: "t" });
+  assert.doesNotMatch(bad, /<b>x<\/b>/);
+});
+
+test("linkCoinpay connects an identity only to an account that has none", async () => {
+  const { linkCoinpay, userByCoinpay } = await import("../src/lib/users.mjs");
+  await linkCoinpay("u_b", "sub_link_1");
+  assert.equal((await userByCoinpay("sub_link_1")).id, "u_b");
+  await linkCoinpay("u_b", "sub_link_2");
+  assert.ok(!(await userByCoinpay("sub_link_2")), "a second identity does not replace the first");
+});
