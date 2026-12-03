@@ -5,7 +5,7 @@ import { config } from "../config.mjs";
 import { COINPAY_UA } from "../lib/coinpay-ua.mjs";
 import { token } from "../lib/crypto.mjs";
 import { createSession, setCeremony, getCeremony, clearCeremony, takeNext } from "../lib/session.mjs";
-import { userByCoinpay, createUserForCoinpay } from "../lib/users.mjs";
+import { userByCoinpay, createUserForCoinpay, linkCoinpay } from "../lib/users.mjs";
 import { profiles } from "../lib/profile.mjs";
 import { RecoveryError, approveStepup } from "../lib/vault-recovery.mjs";
 import { saveOpenProfileContact } from "@profullstack/profile";
@@ -22,7 +22,9 @@ coinpayRouter.get("/auth/coinpay/start", (req, res) => {
   // A vault-recovery confirmation rides the same round trip (the redirect URI
   // registered with CoinPay is this router's callback); it signs nobody in.
   const stepup = typeof req.query.stepup === "string" && /^[A-Za-z0-9_-]{20,64}$/.test(req.query.stepup) ? req.query.stepup : null;
-  setCeremony(res, "cp", { state, verifier, ...(stepup ? { stepup } : {}) }, 1000 * 60 * 10);
+  // Settings > "Connect CoinPay": bind this CoinPay identity to the account that is signed in now.
+  const link = req.query.link === "1" && req.user ? String(req.user.id) : null;
+  setCeremony(res, "cp", { state, verifier, ...(stepup ? { stepup } : {}), ...(link ? { link } : {}) }, 1000 * 60 * 10);
 
   const u = new URL(config.coinpay.oauth.authorizeUrl);
   u.searchParams.set("response_type", "code");
@@ -76,6 +78,16 @@ coinpayRouter.get("/auth/coinpay/callback", async (req, res) => {
       } catch (e) {
         return res.redirect(back(e instanceof RecoveryError ? e.message : "Could not confirm with CoinPay."));
       }
+    }
+    if (ceremony.link) {
+      // Bound by the CoinPay subject, to the account that started this while signed in and is
+      // still the one signed in. An identity that already belongs to another account is refused.
+      const settings = (q) => `/settings?${q}#vault-recovery`;
+      if (!req.user || String(req.user.id) !== ceremony.link) return res.redirect(settings(`coinpay_err=${encodeURIComponent("Sign in again, then connect CoinPay.")}`));
+      const owner = await userByCoinpay(sub);
+      if (owner && String(owner.id) !== ceremony.link) return res.redirect(settings(`coinpay_err=${encodeURIComponent("That CoinPay account is already connected to a different LogicSRC account.")}`));
+      if (!owner) await linkCoinpay(ceremony.link, sub);
+      return res.redirect(settings("coinpay=linked"));
     }
     let user = await userByCoinpay(sub);
     if (!user) user = await createUserForCoinpay(sub, info.name || info.username);

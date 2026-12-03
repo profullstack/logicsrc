@@ -26,4 +26,7 @@ export async function createUserPasskey(displayName) {
 
 export const userByEmail = (email) => get(`SELECT * FROM users WHERE email = ?`, [String(email).toLowerCase()]);
 export const userByCoinpay = (sub) => get(`SELECT * FROM users WHERE coinpay_sub = ?`, [sub]);
+/** Connect a CoinPay identity to an existing account that has none. coinpay_sub is UNIQUE, so one identity is one account. */
+export const linkCoinpay = (userId, sub) =>
+  run(`UPDATE users SET coinpay_sub = ? WHERE id = ? AND coinpay_sub IS NULL`, [sub, userId]);
 export const userById = (uid) => get(`SELECT * FROM users WHERE id = ?`, [uid]);

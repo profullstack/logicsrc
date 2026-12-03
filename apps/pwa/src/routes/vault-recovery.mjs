@@ -291,6 +291,28 @@ export async function vaultRecoveryCard(req) {
     : status.enrolled
     ? `<form method="post" action="/settings/vault-recovery/disable" style="margin-top:12px">${csrfInput(req)}<button class="btn danger">Turn email recovery off</button></form>`
     : `<p class="dim" style="font-size:.85rem">Turn it on from the CLI (it needs your unlocked vault): <code>logicsrc vault recovery enable</code></p>`;
+  // What the account can confirm an assisted recovery with, and a way to add one.
+  const m = status.stepupMethods || { passkey: false, coinpay: false };
+  const linked =
+    req.query.passkey === "added"
+      ? `<div class="notice ok">Passkey added.</div>`
+      : req.query.coinpay === "linked"
+      ? `<div class="notice ok">CoinPay account connected.</div>`
+      : typeof req.query.coinpay_err === "string"
+      ? `<div class="notice err">${esc(req.query.coinpay_err)}</div>`
+      : "";
+  const secondProof = `
+        ${linked}
+        <div class="mono" style="font-size:.8rem;display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+          ${pill(m.passkey, "passkey on this account", "no passkey")}
+          ${pill(m.coinpay, "CoinPay connected", "CoinPay not connected")}
+        </div>
+        <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:10px">
+          <button class="btn" type="button" id="passkey-add">${m.passkey ? "Add another passkey" : "Add a passkey"}</button>
+          ${!m.coinpay && config.coinpayLoginEnabled ? `<a class="btn" href="/auth/coinpay/start?link=1">Connect CoinPay</a>` : ""}
+        </div>
+        <p class="dim" id="passkey-add-msg" style="font-size:.85rem;margin:6px 0 0"></p>
+        <script src="/vendor/simplewebauthn-browser.umd.js" defer></script><script src="/passkey-add.js" defer></script>`;
   return `
     <div class="card" id="vault-recovery" style="margin-top:20px"><div class="card-head"><span class="h">Vault email recovery — $${esc(String(status.priceUsd))} lifetime</span></div>
       <div class="card-body">
@@ -301,6 +323,7 @@ export async function vaultRecoveryCard(req) {
           ${pill(status.enrolled, `enrolled ${esc(status.enrolledAt ? status.enrolledAt.slice(0, 10) : "")}`, "not enrolled")}
           ${status.email ? `<span class="faint">codes go to ${esc(status.email)}</span>` : ""}
         </div>
+        ${secondProof}
         <p class="dim" style="font-size:.85rem">${status.assisted
           ? `<b>Assisted recovery is on.</b> No old email is needed: recovery asks for the emailed one-time code and a passkey or CoinPay sign-in. To make that possible the server keeps both halves of your recovery key, sealed, so it is able to open your vault. Turn it off with <code>logicsrc vault recovery enable</code> (without <code>--assisted</code>).`
           : `Delete your email? <code>logicsrc vault recovery enable --assisted</code> makes recovery ask for a passkey or CoinPay sign-in instead of the code in the enrollment email. The trade: the server then holds everything needed to open your vault.`}</p>
