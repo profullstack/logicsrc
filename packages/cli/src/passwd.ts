@@ -16,17 +16,20 @@ import {
   recoverUserKeyByEmail,
   resetRecoveryKey,
   rewrapUserKey,
+  pullVault,
+  pushVault,
   stableUuid,
   toBase64,
   unlockVault,
   unlockWithRecoveryKey,
   type EmailRecoveryClient,
+  type SyncRemote,
   type VaultMeta,
   type VaultStore
 } from "@logicsrc/opencreds";
 import { KeyringStore, createKeyring, fingerprintOf, openEntry, sealEntry, unlockKeyring, type KeyringEntry } from "./keyring.js";
 import { accountKeyringRemote, syncKeyring, type KeyringRemote } from "./keyring-sync.js";
-import { accountRecoveryFor } from "./vault-sync.js";
+import { accountRecoveryFor, accountRemoteFor } from "./vault-sync.js";
 
 /**
  * `logicsrc passwd`: one password for the personal vault and the SSH keyring.
@@ -106,6 +109,8 @@ export interface PasswdDeps {
   vault?: VaultStore;
   keyring?: KeyringStore;
   remote?: () => KeyringRemote | undefined;
+  /** The account's copy of the vault, pushed in the same run so every machine gets the new password. */
+  vaultRemote?: (store: VaultStore) => SyncRemote | undefined;
   /** Email recovery for the vault (`--email`). */
   recovery?: (store: VaultStore) => EmailRecoveryClient | undefined;
   /** Where the keyring's key files live on disk, to refill a keyring that had to be reset. */
@@ -120,6 +125,8 @@ export interface PasswdResult {
   keyring: "changed" | "created" | "missing";
   keyringRecoveryKey?: string;
   keyringSynced: boolean;
+  /** The account's copy of the vault carries the new password (other machines take it on their next sync). */
+  vaultSynced: boolean;
   /** `--email`: the vault's new offline recovery key (the old one stops working). */
   vaultRecoveryKey?: string;
   /** `--email`: whether email recovery was re-armed with a new code, and where it was sent. */
@@ -259,6 +266,20 @@ export async function changeAllPasswords(
   const say = deps.say ?? ((line: string) => console.error(line));
   const remoteFor = deps.remote ?? accountKeyringRemote;
 
+  // 0. The account's vault first. A password set on another machine since the last
+  // sync would otherwise win over the one chosen here ("the account's wins" on a
+  // later pull), and a machine with no local vault yet gets one to reset.
+  const vaultRemote = opts.noSync ? undefined : (deps.vaultRemote ?? accountRemoteFor)(vault);
+  let pulled = false;
+  if (vaultRemote) {
+    try {
+      await pullVault(vault, vaultRemote);
+      pulled = true;
+    } catch (e) {
+      say(`Could not read the account's vault first (${(e as Error).message}); changing this machine's copy only.`);
+    }
+  }
+
   // 1. Open what exists, before asking for anything new.
   const vaultMeta = vault.readMeta();
   let opened: { userKey: Uint8Array; password?: string } | undefined;
@@ -299,6 +320,7 @@ export async function changeAllPasswords(
     vault: "missing",
     keyring: "missing",
     keyringSynced: false,
+    vaultSynced: false,
     keyringEscrowed: false,
     keysReimported: [],
     keysLost: []
@@ -369,7 +391,21 @@ export async function changeAllPasswords(
     }
   }
 
-  // 4. Replace the account's keyring copy, which still carries the old wrap.
+  // 4. The account's copies, in this same run: the reset is for everything the
+  // account owns, and other machines only ever see the account's copy.
+  if (result.vault === "changed" && opened && vaultRemote) {
+    if (pulled) {
+      try {
+        await pushVault(vault, vaultRemote, opened.userKey);
+        result.vaultSynced = true;
+      } catch (e) {
+        say(`Vault sync skipped: ${(e as Error).message}. Run: logicsrc vault sync`);
+      }
+    } else {
+      say("Vault sync skipped. Run: logicsrc vault sync");
+    }
+  }
+  // Replace the account's keyring copy, which still carries the old wrap.
   if (result.keyring !== "missing" && !opts.noSync && keyring.readSync().cloud) {
     const remote = remoteFor();
     if (remote) {
@@ -396,7 +432,9 @@ export function registerPasswdCommand(program: Command): void {
       `
 Not one stored item is re-encrypted: each store's key is re-wrapped under the new
 password. Your recovery keys keep working. Other machines pick up the vault
-change on their next sync; for the keyring run there: logicsrc keyring sync --use-remote
+change on their next \`logicsrc vault sync\`, and the keyring change on their next
+\`logicsrc keyring sync\` (no flag needed: a newer password or a reset keyring that
+holds every key the machine has is taken from the account).
 
   logicsrc passwd            you know the current password (or have the recovery keys)
   logicsrc passwd --email    you know nothing: needs \`logicsrc login\` and email recovery
@@ -409,7 +447,9 @@ Each run stores the keyring's key as an item in your vault, so the next
     .action(async (opts: { resetKeyring?: boolean; sync?: boolean; email?: boolean }) => {
       try {
         const r = await changeAllPasswords({ resetKeyring: opts.resetKeyring, noSync: opts.sync === false, email: opts.email });
-        console.error(`Vault: ${r.vault}. Keyring: ${r.keyring}${r.keyringSynced ? " (account copy replaced)" : ""}.`);
+        console.error(
+          `Vault: ${r.vault}${r.vaultSynced ? " (account copy updated)" : ""}. Keyring: ${r.keyring}${r.keyringSynced ? " (account copy replaced)" : ""}.`
+        );
         if (r.vaultRecoveryKey) {
           console.error(`NEW VAULT RECOVERY KEY (shown once, store it offline; the old one no longer works):\n  ${r.vaultRecoveryKey}`);
         }
@@ -426,7 +466,10 @@ Each run stores the keyring's key as an item in your vault, so the next
         } else if (r.emailRearmError) {
           console.error(`Email recovery is OFF now and could not be re-armed (${r.emailRearmError}). Run: logicsrc vault recovery enable`);
         }
-        if (r.vault === "changed") console.error("Run `logicsrc vault sync` to send the vault change to your account.");
+        if (r.vault === "changed" && !r.vaultSynced) console.error("Run `logicsrc vault sync` to send the vault change to your account.");
+        if (r.vaultSynced || r.keyringSynced) {
+          console.error("Your other machines take the new password on their next `logicsrc vault sync` and `logicsrc keyring sync`.");
+        }
       } catch (e) {
         console.error((e as Error).message);
         process.exitCode = 1;
