@@ -166,14 +166,22 @@ export function createRecoveryClient(
     },
     async enroll(payload: EscrowEnrollment) {
       const body = await call("POST", "/enroll", payload);
-      return { enrolled: Boolean(body.enrolled), email: String(body.email ?? "") };
+      return { enrolled: Boolean(body.enrolled), email: String(body.email ?? ""), assisted: body.assisted === true };
     },
     async start() {
       const body = await call("POST", "/start");
       return { sent: Boolean(body.sent), email: typeof body.email === "string" ? body.email : undefined };
     },
-    async claim(code: string) {
-      return (await call("POST", "/claim", { code })) as unknown as EscrowMaterial;
+    async claim(code: string, stepupId?: string) {
+      return (await call("POST", "/claim", stepupId ? { code, stepup: stepupId } : { code })) as unknown as EscrowMaterial;
+    },
+    async stepup() {
+      const body = await call("POST", "/stepup");
+      return { id: String(body.id), url: String(body.url), expiresIn: Number(body.expiresIn) || 600 };
+    },
+    async stepupStatus(id: string) {
+      const body = await call("GET", `/stepup/${encodeURIComponent(id)}`);
+      return { status: String(body.status), method: typeof body.method === "string" ? body.method : null };
     },
     async disable() {
       const body = await call("DELETE", "");

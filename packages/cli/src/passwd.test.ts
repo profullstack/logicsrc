@@ -344,6 +344,116 @@ function fakeVaultAccount() {
   return { remote, meta: () => held?.meta, has: (id: string) => Boolean(rows.get(id)?.envelope) };
 }
 
+/** An account with assisted recovery: it keeps U too and releases it for a confirmed step-up. */
+function fakeAssistedRecovery() {
+  let enrollment: (EscrowMaterial & { userShare?: string; assisted: boolean }) | null = null;
+  let otp: { code: string; used: boolean } | null = null;
+  const stepups = new Map<string, string>();
+  const state = { enrolls: 0, polls: 0, approveAfterPolls: 2 };
+  const client: EmailRecoveryClient = {
+    label: "fake.test",
+    async status() {
+      return { enrolled: Boolean(enrollment), enrolledAt: null, email: "m***@example.com", purchased: true, priceUsd: 5, assisted: Boolean(enrollment?.assisted), stepupMethods: { passkey: true, coinpay: false } };
+    },
+    async checkout() {
+      return { url: "https://pay.test/1", priceUsd: 5 };
+    },
+    async enroll(p: EscrowEnrollment) {
+      state.enrolls++;
+      enrollment = { escrowBlob: p.escrowBlob, escrowIv: p.escrowIv, serverShare: p.serverShare, vaultCreatedAt: p.vaultCreatedAt, assisted: p.assisted === true, userShare: p.assisted ? p.userShare : undefined };
+      otp = null;
+      return { enrolled: true, email: "m***@example.com", assisted: p.assisted === true };
+    },
+    async start() {
+      otp = { code: "12345678", used: false };
+      return { sent: true, email: "m***@example.com" };
+    },
+    async claim(code: string, stepupId?: string) {
+      if (!stepupId || stepups.get(stepupId) !== "approved") throw new EmailRecoveryError("Confirm the recovery in your browser first", 403, "stepup_required");
+      if (!otp || otp.used || otp.code !== code) throw new EmailRecoveryError("Wrong one-time code", 401, "wrong_code");
+      otp.used = true;
+      stepups.set(stepupId, "used");
+      const { assisted: _a, ...material } = enrollment!;
+      return { ...material };
+    },
+    async stepup() {
+      stepups.set("su_1", "pending");
+      return { id: "su_1", url: "https://fake.test/recover/confirm/su_1", expiresIn: 600 };
+    },
+    async stepupStatus(id: string) {
+      // The person confirms in the browser a moment later.
+      if (++state.polls >= state.approveAfterPolls && stepups.get(id) === "pending") stepups.set(id, "approved");
+      return { status: stepups.get(id) ?? "expired" };
+    },
+    async disable() {
+      enrollment = null;
+      return { disabled: true };
+    }
+  };
+  return { client, state, assisted: () => Boolean(enrollment?.assisted) };
+}
+
+describe("logicsrc passwd --email with assisted recovery", () => {
+  it("asks for no enrollment-email code: a browser confirmation and the one-time code are enough", async () => {
+    await seed("lost", "also lost");
+    const server = fakeAssistedRecovery();
+    await enrollEmailRecovery(server.client, vault.readMeta()!, await unlockVault(vault.readMeta()!, "lost"), { assisted: true });
+    const said: string[] = [];
+
+    const r = await changeAllPasswords(
+      { noSync: true, email: true },
+      {
+        vault,
+        keyring,
+        sshDir: join(dir, "nowhere"),
+        recovery: () => server.client,
+        sleep: async () => {},
+        // Only the one-time code, then Enter twice for the lost keyring. No recovery code prompt.
+        ask: answers("12345678", "", ""),
+        askNew: async () => "one password",
+        say: (l) => said.push(l)
+      }
+    );
+    expect(r).toMatchObject({ vault: "changed", keyring: "created", emailRearmed: true, assistedRecovery: true });
+    await expect(unlockVault(vault.readMeta()!, "one password")).resolves.toBeInstanceOf(Uint8Array);
+    expect(said.join("\n")).toMatch(/https:\/\/fake\.test\/recover\/confirm\/su_1/);
+    expect(said.join("\n")).not.toMatch(/enrollment email|email-recovery code/);
+    // Re-armed the same way: still assisted.
+    expect(server.state.enrolls).toBe(2);
+    expect(server.assisted()).toBe(true);
+  }, 60_000);
+
+  it("gives up cleanly, changing nothing, when the link is never confirmed", async () => {
+    await seed("lost", "also lost");
+    const server = fakeAssistedRecovery();
+    await enrollEmailRecovery(server.client, vault.readMeta()!, await unlockVault(vault.readMeta()!, "lost"), { assisted: true });
+    server.state.approveAfterPolls = Number.POSITIVE_INFINITY;
+    const before = JSON.stringify(vault.readMeta());
+    let polls = 0;
+    const realNow = Date.now;
+    await expect(
+      changeAllPasswords(
+        { noSync: true, email: true },
+        {
+          vault,
+          keyring,
+          recovery: () => server.client,
+          // Each wait jumps the clock past the link's lifetime.
+          sleep: async () => {
+            if (++polls > 1) Date.now = () => realNow() + 11 * 60 * 1000;
+          },
+          ask: answers(),
+          askNew: async () => "n",
+          say: () => {}
+        }
+      ).finally(() => {
+        Date.now = realNow;
+      })
+    ).rejects.toThrow(/expired before it was confirmed/);
+    expect(JSON.stringify(vault.readMeta())).toBe(before);
+  }, 60_000);
+});
+
 describe("logicsrc passwd across machines", () => {
   it("an email reset on a machine that is behind the account still wins everywhere", async () => {
     const account = fakeVaultAccount();

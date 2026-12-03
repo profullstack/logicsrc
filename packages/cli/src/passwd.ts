@@ -10,10 +10,9 @@ import {
   encryptItem,
   enrollEmailRecovery,
   fromBase64,
-  parseRecoveryCode,
+  obtainUserKeyByEmail,
   promptNewSecret,
   promptSecret,
-  recoverUserKeyByEmail,
   resetRecoveryKey,
   rewrapUserKey,
   pullVault,
@@ -113,6 +112,8 @@ export interface PasswdDeps {
   vaultRemote?: (store: VaultStore) => SyncRemote | undefined;
   /** Email recovery for the vault (`--email`). */
   recovery?: (store: VaultStore) => EmailRecoveryClient | undefined;
+  /** Test seam for the wait while a browser confirmation is pending. */
+  sleep?: (ms: number) => Promise<void>;
   /** Where the keyring's key files live on disk, to refill a keyring that had to be reset. */
   sshDir?: string;
   ask?: (label: string) => Promise<string>;
@@ -133,6 +134,8 @@ export interface PasswdResult {
   emailRearmed?: boolean;
   emailRearmedTo?: string;
   emailRearmError?: string;
+  /** The account uses assisted recovery (browser confirmation, no enrollment-email code). */
+  assistedRecovery?: boolean;
   /** The keyring's key is now kept in the vault, so `passwd --email` can open it next time. */
   keyringEscrowed: boolean;
   /** After a reset: keys put back from disk, and keys that were only in the old keyring. */
@@ -140,25 +143,26 @@ export interface PasswdResult {
   keysLost: string[];
 }
 
-/** Open the vault with the two emailed codes. Nothing is written here. */
+/** Open the vault through email recovery (assisted or with the emailed recovery code). Nothing is written here. */
 async function openVaultByEmail(
   vault: VaultStore,
   meta: VaultMeta,
   client: EmailRecoveryClient,
   ask: (l: string) => Promise<string>,
-  say: (line: string) => void
-): Promise<Uint8Array> {
-  say('Email reset needs the recovery code from your newest "Your LogicSRC vault email-recovery code" email.');
-  const userShare = await parseRecoveryCode(await ask("Recovery code from the enrollment email: "));
-  try {
-    const started = await client.start();
-    say(`A one-time code was emailed to ${started.email ?? "your account email"}. It expires in 15 minutes.`);
-    const code = (await ask("One-time code from the email just sent: ")).replace(/\s+/g, "");
-    const material = await client.claim(code);
-    return await recoverUserKeyByEmail({ meta, material, userShare, envelopes: vault.listEnvelopes() });
-  } finally {
-    userShare.fill(0);
-  }
+  say: (line: string) => void,
+  sleep?: (ms: number) => Promise<void>
+): Promise<{ userKey: Uint8Array; assisted: boolean }> {
+  return obtainUserKeyByEmail({
+    store: vault,
+    meta,
+    client,
+    say,
+    prompts: {
+      recoveryCode: () => ask("Recovery code from the enrollment email: "),
+      oneTimeCode: () => ask("One-time code from the email just sent: "),
+      sleep
+    }
+  });
 }
 
 /** With `--email` the old keyring passphrase may be gone too: every prompt can be skipped, and skipping all of them means a reset. */
@@ -284,11 +288,14 @@ export async function changeAllPasswords(
   const vaultMeta = vault.readMeta();
   let opened: { userKey: Uint8Array; password?: string } | undefined;
   let recoveryClient: EmailRecoveryClient | undefined;
+  let assistedRecovery = false;
   if (opts.email) {
     if (!vaultMeta) throw new Error("No personal vault on this machine. Run `logicsrc login` and `logicsrc vault sync` first, then this again.");
     recoveryClient = (deps.recovery ?? accountRecoveryFor)(vault);
     if (!recoveryClient) throw new Error("Email reset works through your account. Run `logicsrc login` first, then this again.");
-    opened = { userKey: await openVaultByEmail(vault, vaultMeta, recoveryClient, ask, say) };
+    const viaEmail = await openVaultByEmail(vault, vaultMeta, recoveryClient, ask, say, deps.sleep);
+    opened = { userKey: viaEmail.userKey };
+    assistedRecovery = viaEmail.assisted;
   } else if (vaultMeta) {
     opened = await openVault(vaultMeta, ask);
   }
@@ -382,7 +389,9 @@ export async function changeAllPasswords(
   // Email recovery was spent by the claim: arm it again with fresh shares.
   if (opts.email && recoveryClient && currentVaultMeta && opened) {
     try {
-      const enrolled = await enrollEmailRecovery(recoveryClient, currentVaultMeta, opened.userKey);
+      // Re-armed the way it was: an account on assisted recovery stays on it.
+      const enrolled = await enrollEmailRecovery(recoveryClient, currentVaultMeta, opened.userKey, { assisted: assistedRecovery });
+      result.assistedRecovery = assistedRecovery;
       result.emailRearmed = Boolean(enrolled.enrolled);
       result.emailRearmedTo = enrolled.email;
     } catch (e) {
@@ -461,8 +470,11 @@ Each run stores the keyring's key as an item in your vault, so the next
           console.error(`Not on this machine's disk, so not in the new keyring: ${r.keysLost.join(", ")}. Add them where the files are: logicsrc keyring add <file>`);
         }
         if (r.keyringEscrowed) console.error("The keyring's key is stored in your vault: next time `logicsrc passwd --email` opens both.");
-        if (r.emailRearmed) {
+        if (r.emailRearmed && r.assistedRecovery) {
+          console.error("Assisted recovery is armed again. You are done: next time you need the emailed one-time code and a passkey or CoinPay sign-in, nothing else.");
+        } else if (r.emailRearmed) {
           console.error(`Email recovery is armed again: a NEW recovery code was emailed to ${r.emailRearmedTo ?? "your account email"}. The code you just used no longer works. You are done: that email is only the replacement to keep.`);
+          console.error("Delete your email? Turn on assisted recovery so no old email is ever needed: logicsrc vault recovery enable --assisted");
         } else if (r.emailRearmError) {
           console.error(`Email recovery is OFF now and could not be re-armed (${r.emailRearmError}). Run: logicsrc vault recovery enable`);
         }

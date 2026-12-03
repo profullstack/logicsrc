@@ -92,6 +92,108 @@ export function openServerShare(row, ring = escrowKeyring()) {
   return Buffer.concat([decipher.update(data.subarray(0, data.length - 16)), decipher.final()]);
 }
 
+// --------------------------------------------------- assisted recovery ---
+// Opt-in. The account asks the server to keep U as well, so recovery needs no
+// old email: the emailed one-time code plus a fresh passkey or CoinPay sign-in
+// (a step-up) releases both shares. Custodial by construction: the server holds
+// everything that opens the vault, sealed under VAULT_ESCROW_KEY. Nothing here
+// applies to an account that did not ask for it.
+
+export const STEPUP_TTL_MS = 10 * 60 * 1000;
+export const STEPUP_METHODS = ["passkey", "coinpay"];
+const userShareAad = (userId) => Buffer.from(`logicsrc:vault-escrow:user-share:v1:${userId}`);
+
+export function sealUserShare(share, userId, ring = escrowKeyring()) {
+  if (!ring.current) throw new Error("VAULT_ESCROW_KEY is not configured");
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv("aes-256-gcm", ring.current, iv);
+  cipher.setAAD(userShareAad(userId));
+  const ct = Buffer.concat([cipher.update(share), cipher.final(), cipher.getAuthTag()]);
+  return { ct: ct.toString("base64"), iv: iv.toString("base64"), version: ring.version };
+}
+
+export function openUserShare(row, ring = escrowKeyring()) {
+  const key = ring.get(row.key_version);
+  if (!key) throw new Error(`No escrow key for version ${row.key_version} (set VAULT_ESCROW_KEY_V${row.key_version})`);
+  const data = Buffer.from(row.user_share_ct, "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(row.user_share_iv, "base64"));
+  decipher.setAAD(userShareAad(row.user_id));
+  decipher.setAuthTag(data.subarray(data.length - 16));
+  return Buffer.concat([decipher.update(data.subarray(0, data.length - 16)), decipher.final()]);
+}
+
+const assistedRow = (enrollmentId) => get(`SELECT * FROM vault_recovery_assisted WHERE enrollment_id = ?`, [enrollmentId]);
+
+/** Which second proofs this account can give: a registered passkey, a connected CoinPay identity. */
+export async function stepupMethods(userId) {
+  const [passkey, user] = await Promise.all([
+    get(`SELECT 1 AS ok FROM webauthn_credentials WHERE user_id = ? LIMIT 1`, [userId]).catch(() => null),
+    get(`SELECT coinpay_sub FROM users WHERE id = ?`, [userId]).catch(() => null),
+  ]);
+  return { passkey: Boolean(passkey), coinpay: Boolean(user?.coinpay_sub) };
+}
+
+/** Open a step-up: the CLI shows its link, a person approves it in a browser with a passkey or CoinPay. */
+export async function createStepup(user, ctx = {}, now = Date.now()) {
+  const enrollment = await activeEnrollment(user.id);
+  if (!enrollment) throw new RecoveryError(404, "not_enrolled", "Email recovery is not enabled for this account.");
+  if (!(await assistedRow(enrollment.id))) {
+    throw new RecoveryError(409, "not_assisted", "Assisted recovery is not on for this account. It needs the recovery code from the enrollment email.");
+  }
+  const methods = await stepupMethods(user.id);
+  if (!methods.passkey && !methods.coinpay) {
+    throw new RecoveryError(409, "no_stepup_method", "This account has no passkey and no connected CoinPay account to confirm with.");
+  }
+  const recent = await all(`SELECT id FROM vault_recovery_stepups WHERE user_id = ? AND created_at > ?`, [user.id, now - HOUR_MS]);
+  if (recent.length >= STARTS_PER_HOUR * 2) {
+    throw new RecoveryError(429, "rate_limited", "Too many recovery confirmations requested. Try again in an hour.");
+  }
+  const stepupId = crypto.randomBytes(24).toString("base64url");
+  await run(
+    `INSERT INTO vault_recovery_stepups (id, user_id, status, created_at, expires_at) VALUES (?,?,?,?,?)`,
+    [stepupId, user.id, "pending", now, now + STEPUP_TTL_MS],
+  );
+  await audit(user.id, "stepup_start", ctx, now);
+  return { id: stepupId, url: `${config.origin}/recover/confirm/${stepupId}`, expiresIn: Math.floor(STEPUP_TTL_MS / 1000), methods };
+}
+
+/** A live step-up by id, or null. Its id is the capability: it says which account, never who is asking. */
+export async function liveStepup(stepupId, now = Date.now()) {
+  if (typeof stepupId !== "string" || !/^[A-Za-z0-9_-]{20,64}$/.test(stepupId)) return null;
+  const row = await get(`SELECT * FROM vault_recovery_stepups WHERE id = ?`, [stepupId]);
+  return row && Number(row.expires_at) > now ? row : null;
+}
+
+/**
+ * Approve a step-up. `provenUserId` is the account the passkey or the CoinPay
+ * subject belongs to, established by the caller from the proof itself: it must
+ * be the step-up's account, or nothing is approved.
+ */
+export async function approveStepup(stepupId, provenUserId, method, ctx = {}, now = Date.now()) {
+  if (!STEPUP_METHODS.includes(method)) throw new RecoveryError(400, "bad_method", "Unknown confirmation method.");
+  const row = await liveStepup(stepupId, now);
+  if (!row) throw new RecoveryError(410, "stepup_expired", "This confirmation link has expired. Start the recovery again.");
+  if (!provenUserId || provenUserId !== row.user_id) {
+    await audit(row.user_id, "stepup_refused", { ...ctx, detail: `${method}: another account` }, now).catch(() => {});
+    throw new RecoveryError(403, "stepup_wrong_account", "That sign-in belongs to a different account than the vault being recovered.");
+  }
+  const done = await run(
+    `UPDATE vault_recovery_stepups SET status = 'approved', method = ?, approved_at = ? WHERE id = ? AND status = 'pending'`,
+    [method, now, stepupId],
+  );
+  if (!affected(done) && row.status !== "approved") {
+    throw new RecoveryError(410, "stepup_expired", "This confirmation was already used. Start the recovery again.");
+  }
+  await audit(row.user_id, "stepup_approved", { ...ctx, detail: method }, now);
+  return { approved: true, method };
+}
+
+export async function stepupStatus(user, stepupId, now = Date.now()) {
+  const row = await liveStepup(stepupId, now);
+  if (!row || row.user_id !== user.id) return { status: "expired" };
+  return { status: row.status, method: row.method || null };
+}
+
 // -------------------------------------------------------- recovery code ---
 // Mirrors formatRecoveryCode in packages/opencreds/src/email-recovery.ts (a
 // test pins that the two agree): 55 Crockford base32 characters of U (256 bits
@@ -257,9 +359,12 @@ export const activeEnrollment = (userId) =>
   get(`SELECT * FROM vault_recovery_enrollments WHERE user_id = ? AND status = 'active' ORDER BY enrolled_at DESC LIMIT 1`, [userId]);
 
 export async function recoveryStatus(user) {
-  const [row, purchased] = await Promise.all([activeEnrollment(user.id), isEntitled(user.id)]);
+  const [row, purchased, methods] = await Promise.all([activeEnrollment(user.id), isEntitled(user.id), stepupMethods(user.id)]);
+  const assisted = row ? Boolean(await assistedRow(row.id).catch(() => null)) : false;
   return {
     enrolled: Boolean(row),
+    assisted,
+    stepupMethods: methods,
     enrolledAt: row ? new Date(Number(row.enrolled_at)).toISOString() : null,
     email: maskEmail(user.email),
     purchased,
@@ -284,7 +389,7 @@ export function parseEnrollment(body) {
   if (!blob || !iv || !serverShare || !userShare || !createdAt) {
     return { error: "Expected { escrowBlob, escrowIv, serverShare, userShare, vaultCreatedAt } (base64; 48, 12, 32 and 32 bytes)." };
   }
-  return { escrowBlob: body.escrowBlob, escrowIv: body.escrowIv, serverShare, userShare, vaultCreatedAt: createdAt };
+  return { escrowBlob: body.escrowBlob, escrowIv: body.escrowIv, serverShare, userShare, vaultCreatedAt: createdAt, assisted: body?.assisted === true };
 }
 
 /** A recovery that finished in the last half hour: this enrollment is the automatic re-arm after it. */
@@ -342,9 +447,18 @@ export function enrollmentEmail(code, { afterRecovery = false } = {}) {
  * row is deleted and the prior enrollment, if any, is untouched.
  */
 export async function enroll(user, parsed, ctx = {}, now = Date.now()) {
+  if (parsed.assisted) {
+    const methods = await stepupMethods(user.id);
+    if (!methods.passkey && !methods.coinpay) {
+      parsed.serverShare.fill(0);
+      parsed.userShare.fill(0);
+      throw new RecoveryError(409, "no_stepup_method", "Assisted recovery confirms with a passkey or a connected CoinPay account, and this account has neither. Add one in Settings first.");
+    }
+  }
   const sealed = sealServerShare(parsed.serverShare, user.id);
   parsed.serverShare.fill(0);
   const rowId = id();
+  const sealedUser = parsed.assisted ? sealUserShare(parsed.userShare, user.id) : null;
   await run(
     `INSERT INTO vault_recovery_enrollments (id, user_id, status, escrow_blob, escrow_iv, server_share_ct, server_share_iv, key_version, vault_created_at, enrolled_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
     [rowId, user.id, "pending", parsed.escrowBlob, parsed.escrowIv, sealed.ct, sealed.iv, sealed.version, parsed.vaultCreatedAt, now],
@@ -368,9 +482,17 @@ export async function enroll(user, parsed, ctx = {}, now = Date.now()) {
     },
     { sql: `UPDATE vault_recovery_enrollments SET status = 'active' WHERE id = ?`, args: [rowId] },
     { sql: `UPDATE vault_recovery_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, args: [now, user.id] },
+    // A new enrollment replaces any stored user share: the old one opens nothing now.
+    { sql: `DELETE FROM vault_recovery_assisted WHERE user_id = ?`, args: [user.id] },
+    ...(sealedUser
+      ? [{
+          sql: `INSERT INTO vault_recovery_assisted (enrollment_id, user_id, user_share_ct, user_share_iv, key_version, created_at) VALUES (?,?,?,?,?,?)`,
+          args: [rowId, user.id, sealedUser.ct, sealedUser.iv, sealedUser.version, now],
+        }]
+      : []),
   ]);
-  await audit(user.id, "enroll", ctx, now);
-  return { ok: true };
+  await audit(user.id, "enroll", { ...ctx, detail: sealedUser ? "assisted" : null }, now);
+  return { ok: true, assisted: Boolean(sealedUser) };
 }
 
 /** Turn it off: the escrow material is deleted, live codes die. */
@@ -380,6 +502,8 @@ export async function disable(userId, ctx = {}, now = Date.now()) {
     [now, userId],
   );
   await run(`UPDATE vault_recovery_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, [now, userId]);
+  await run(`DELETE FROM vault_recovery_assisted WHERE user_id = ?`, [userId]);
+  await run(`UPDATE vault_recovery_stepups SET status = 'used', used_at = ? WHERE user_id = ? AND status <> 'used'`, [now, userId]);
   const disabled = affected(r) > 0;
   if (disabled) await audit(userId, "disable", ctx, now);
   return { disabled };
@@ -436,7 +560,16 @@ export async function startRecovery(user, ctx = {}, now = Date.now()) {
 }
 
 /** Spend a one-time code; on success release the escrow material with S decrypted. */
-export async function claimRecovery(user, code, ctx = {}, now = Date.now()) {
+export async function claimRecovery(user, code, ctx = {}, now = Date.now(), stepupId = null) {
+  // Assisted recovery: the second proof is checked BEFORE the one-time code is
+  // looked at, so a missing or stale confirmation never spends the code.
+  let stepup = null;
+  if (stepupId) {
+    stepup = await liveStepup(stepupId, now);
+    if (!stepup || stepup.user_id !== user.id || stepup.status !== "approved") {
+      throw new RecoveryError(403, "stepup_required", "Confirm the recovery in your browser first (passkey or CoinPay), then enter the one-time code.");
+    }
+  }
   const entered = String(code ?? "").replace(/\s+/g, "");
   const row = await get(`SELECT * FROM vault_recovery_codes WHERE user_id = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1`, [user.id]);
   if (!row || Number(row.expires_at) <= now) {
@@ -473,7 +606,17 @@ export async function claimRecovery(user, code, ctx = {}, now = Date.now()) {
     vaultCreatedAt: enrollment.vault_created_at,
   };
   share.fill(0);
-  await audit(user.id, "claim", ctx, now);
+  if (stepup) {
+    const stored = await assistedRow(enrollment.id);
+    if (!stored) throw new RecoveryError(409, "not_assisted", "Assisted recovery is not on for this account.");
+    // Single use, like the code: only the update that flips the status wins.
+    const used = await run(`UPDATE vault_recovery_stepups SET status = 'used', used_at = ? WHERE id = ? AND status = 'approved'`, [now, stepup.id]);
+    if (!affected(used)) throw new RecoveryError(410, "stepup_expired", "That confirmation was already used. Start the recovery again.");
+    const userShare = openUserShare(stored);
+    material.userShare = userShare.toString("base64");
+    userShare.fill(0);
+  }
+  await audit(user.id, "claim", { ...ctx, detail: stepup ? `assisted:${stepup.method}` : null }, now);
   await sendMail(
     user.email,
     "Your LogicSRC vault email recovery was used",

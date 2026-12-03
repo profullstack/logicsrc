@@ -7,6 +7,7 @@ import { token } from "../lib/crypto.mjs";
 import { createSession, setCeremony, getCeremony, clearCeremony, takeNext } from "../lib/session.mjs";
 import { userByCoinpay, createUserForCoinpay } from "../lib/users.mjs";
 import { profiles } from "../lib/profile.mjs";
+import { RecoveryError, approveStepup } from "../lib/vault-recovery.mjs";
 import { saveOpenProfileContact } from "@profullstack/profile";
 
 export const coinpayRouter = Router();
@@ -18,7 +19,10 @@ coinpayRouter.get("/auth/coinpay/start", (req, res) => {
   const state = token(16);
   const verifier = b64url(crypto.randomBytes(32));
   const challenge = b64url(crypto.createHash("sha256").update(verifier).digest());
-  setCeremony(res, "cp", { state, verifier }, 1000 * 60 * 10);
+  // A vault-recovery confirmation rides the same round trip (the redirect URI
+  // registered with CoinPay is this router's callback); it signs nobody in.
+  const stepup = typeof req.query.stepup === "string" && /^[A-Za-z0-9_-]{20,64}$/.test(req.query.stepup) ? req.query.stepup : null;
+  setCeremony(res, "cp", { state, verifier, ...(stepup ? { stepup } : {}) }, 1000 * 60 * 10);
 
   const u = new URL(config.coinpay.oauth.authorizeUrl);
   u.searchParams.set("response_type", "code");
@@ -34,8 +38,10 @@ coinpayRouter.get("/auth/coinpay/start", (req, res) => {
 coinpayRouter.get("/auth/coinpay/callback", async (req, res) => {
   const ceremony = getCeremony(req, "cp");
   clearCeremony(res, "cp");
+  const stepup = ceremony?.stepup || null;
+  const back = (err) => (stepup ? `/recover/confirm/${encodeURIComponent(stepup)}${err ? `?err=${encodeURIComponent(err)}` : ""}` : null);
   if (!ceremony || req.query.state !== ceremony.state) return res.redirect("/?err=coinpay-state");
-  if (!req.query.code) return res.redirect("/?err=coinpay-denied");
+  if (!req.query.code) return res.redirect(back("CoinPay sign-in was cancelled.") || "/?err=coinpay-denied");
 
   try {
     const tokenRes = await fetch(config.coinpay.oauth.tokenUrl, {
@@ -60,6 +66,17 @@ coinpayRouter.get("/auth/coinpay/callback", async (req, res) => {
     const sub = String(info.sub || info.id || info.user_id || "");
     if (!sub) throw new Error("no subject in userinfo");
 
+    if (stepup) {
+      // Confirming a vault recovery: bound by the CoinPay subject only (never by
+      // email, never creating an account), and no session is made.
+      const owner = await userByCoinpay(sub);
+      try {
+        await approveStepup(stepup, owner?.id || null, "coinpay", { ip: (req.ip || "").replace(/^::ffff:/, "") || null, userAgent: String(req.get("user-agent") || "").slice(0, 300) || null });
+        return res.redirect(back(""));
+      } catch (e) {
+        return res.redirect(back(e instanceof RecoveryError ? e.message : "Could not confirm with CoinPay."));
+      }
+    }
     let user = await userByCoinpay(sub);
     if (!user) user = await createUserForCoinpay(sub, info.name || info.username);
     if (typeof info.openprofile_url === "string") {
@@ -73,6 +90,6 @@ coinpayRouter.get("/auth/coinpay/callback", async (req, res) => {
     res.redirect(takeNext(req, res) || "/");
   } catch (e) {
     console.error("coinpay login failed:", e.message);
-    res.redirect("/?err=coinpay-failed");
+    res.redirect(back("CoinPay sign-in failed. Try again.") || "/?err=coinpay-failed");
   }
 });
