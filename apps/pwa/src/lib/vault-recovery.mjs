@@ -13,7 +13,7 @@
 // can: docs/opencreds/security.md says so plainly.
 //
 // Recovering releases S only against a fresh 8-digit code mailed at that time
-// (15 minutes, 5 tries, single use, 3 per hour), and every claim is audited and
+// (15 minutes, 5 tries, single use, 10 per hour), and every claim is audited and
 // announced by email.
 import crypto from "node:crypto";
 import { readWebhook } from "@profullstack/coinpay-onboard";
@@ -25,7 +25,10 @@ import { coinpayClient, PROPERTY } from "./auto-rotation.mjs";
 export const PURPOSE = "vault_recovery";
 export const CODE_TTL_MS = 15 * 60 * 1000;
 export const CODE_MAX_ATTEMPTS = 5;
-export const STARTS_PER_HOUR = 3;
+// Ten, not three: three locked a real owner out for an hour after a few honest
+// retries (2026-12-03). The guess budget is still tiny: 10 codes x 5 tries an
+// hour against 10^8 possibilities, and every start mails the owner.
+export const STARTS_PER_HOUR = 10;
 export const HOUR_MS = 60 * 60 * 1000;
 export const SHARE_BYTES = 32;
 export const IV_BYTES = 12;
@@ -145,7 +148,7 @@ export async function createStepup(user, ctx = {}, now = Date.now()) {
     throw new RecoveryError(409, "no_stepup_method", "This account has no passkey and no connected CoinPay account to confirm with.");
   }
   const recent = await all(`SELECT id FROM vault_recovery_stepups WHERE user_id = ? AND created_at > ?`, [user.id, now - HOUR_MS]);
-  if (recent.length >= STARTS_PER_HOUR * 2) {
+  if (recent.length >= STARTS_PER_HOUR) {
     throw new RecoveryError(429, "rate_limited", "Too many recovery confirmations requested. Try again in an hour.");
   }
   const stepupId = crypto.randomBytes(24).toString("base64url");
