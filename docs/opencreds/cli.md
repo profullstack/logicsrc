@@ -60,6 +60,7 @@ logicsrc vault recovery buy               # CoinPay checkout link ($5, lifetime)
 logicsrc vault recovery enable            # enroll; emails a recovery code to keep
 logicsrc vault recovery disable           # server deletes its escrow share and blob
 logicsrc vault recover --email            # recovery code + fresh one-time code, then a new password
+logicsrc passwd --email                   # the same two codes, then ONE new password for the vault and the SSH keyring
 ```
 
 An opt-in, paid account feature; the standalone `opencreds` binary has no
