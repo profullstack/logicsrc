@@ -114,7 +114,7 @@ export function keyCoversVault(key, vaultName) {
 
 export const listApiKeys = async (userId) =>
   (await all(
-    `SELECT k.id, k.name, k.prefix, k.created_at, k.last_used_at, k.kind, k.team_id, k.vault_scope, k.read_only, k.expires_at, k.public_key, t.slug AS team_slug
+    `SELECT k.id, k.name, k.prefix, k.created_at, k.last_used_at, k.kind, k.team_id, k.vault_scope, k.read_only, k.expires_at, k.public_key, k.pq_public_key, t.slug AS team_slug
        FROM api_keys k LEFT JOIN credshare_teams t ON t.id = k.team_id
       WHERE k.user_id = ? ORDER BY k.created_at DESC`,
     [userId]
@@ -133,6 +133,7 @@ export function keyJson(k) {
     expiresAt: k.expiresAt ?? null,
     expired: !keyIsLive(k),
     publicKey: k.public_key ?? null,
+    pqPublicKey: k.pq_public_key ?? null,
     createdAt: Number(k.created_at),
     lastUsedAt: k.last_used_at == null ? null : Number(k.last_used_at)
   };

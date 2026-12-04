@@ -35,6 +35,8 @@ export interface LocalIdentity {
   team?: string;
   /** The public key is on the server, so no command needs to register it again. */
   registered?: boolean;
+  /** The post-quantum public key is on the server too. */
+  pqRegistered?: boolean;
 }
 
 /**

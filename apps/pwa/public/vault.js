@@ -48,16 +48,12 @@
     return window.sodium.ready.then(function () { return window.sodium; });
   }
 
-  // Accept the bare base64 key, the key in quotes, or the whole identity.json.
+  // Accept the bare key (either half-count), the key in quotes, or the whole
+  // identity.json. Parsing and the grant crypto live in identity-key.js.
+  var ID = window.logicsrcIdentity;
   function parseKey(raw) {
-    var text = String(raw || "").trim();
-    if (text.charAt(0) === "{") {
-      var json;
-      try { json = JSON.parse(text); } catch (_) { throw new Error("That looks like JSON but does not parse."); }
-      text = (json.keys && json.keys.secretKey) || json.secretKey || "";
-      if (!text) throw new Error("No keys.secretKey in that JSON.");
-    }
-    return text.replace(/^["']|["']$/g, "").replace(/\s+/g, "");
+    if (!ID) throw new Error("The crypto library did not load. Reload the page.");
+    return ID.parse(raw);
   }
 
   function getJSON(url) {
@@ -73,18 +69,18 @@
   function unlock(secretKeyB64) {
     return sodium().then(function (na) {
       var V = na.base64_variants.ORIGINAL;
-      var sk;
-      try { sk = na.from_base64(secretKeyB64, V); } catch (_) { throw new Error("That is not a base64 key."); }
-      if (sk.length !== na.crypto_box_SECRETKEYBYTES) throw new Error("That key is " + sk.length + " bytes; an identity key is " + na.crypto_box_SECRETKEYBYTES + ".");
-      var pk = na.crypto_scalarmult_base(sk);
-      if (na.to_base64(pk, V) !== registered) {
+      var id = ID.split(na, secretKeyB64);
+      if (na.to_base64(id.pk, V) !== registered) {
         throw new Error("That key does not match the identity registered for your account. It may be from another machine. Your account uses the key from the last machine that ran logicsrc login.");
       }
       if (!hasGrant) throw new Error("Key accepted, but you have no grant for this vault yet.");
       return getJSON("/api/credshare/vaults/" + encodeURIComponent(vaultId) + "/grant").then(function (g) {
         var dek;
-        try { dek = na.crypto_box_seal_open(na.from_base64(g.wrappedDek, V), pk, sk); }
-        catch (_) { throw new Error("Your key cannot open this vault's grant. It was sealed to an older key, so ask a member to grant you again."); }
+        try { dek = ID.openGrant(na, g.wrappedDek, id); }
+        catch (err) {
+          if (err && err.code === "pq_key_missing") throw err;
+          throw new Error("Your key cannot open this vault's grant. It was sealed to an older key, so ask a member to grant you again.");
+        }
         return getJSON("/api/credshare/vaults/" + encodeURIComponent(vaultId) + "/secrets").then(function (body) {
           var out = {}, failed = [];
           (body.secrets || []).forEach(function (s) {
@@ -228,8 +224,7 @@
         if (!vaultDek) { keySay("Unlock the vault with your key first.", true); return; }
         btn.disabled = true;
         sodium().then(function (na) {
-          var V = na.base64_variants.ORIGINAL;
-          var sealed = na.to_base64(na.crypto_box_seal(vaultDek, na.from_base64(btn.getAttribute("data-key-public"), V)), V);
+          var sealed = ID.seal(na, vaultDek, btn.getAttribute("data-key-public"), btn.getAttribute("data-key-pq-public") || "");
           return fetch(url, {
             method: "POST",
             credentials: "same-origin",
@@ -268,15 +263,15 @@
       if (me.user && me.user.publicKey) throw new Error("A key was registered since this page loaded. Reload and paste that one.");
       return sodium();
     }).then(function (na) {
-      var V = na.base64_variants.ORIGINAL;
-      var kp = na.crypto_box_keypair();
-      var publicKey = na.to_base64(kp.publicKey, V), secretKey = na.to_base64(kp.privateKey, V);
+      // Both halves from the start: X25519 and the post-quantum key.
+      var fresh = ID.generate(na);
+      var secretKey = fresh.secret;
       var m = document.cookie.match(/(?:^|; )mc_csrf=([^;]+)/);
       return fetch("/api/credshare/keys", {
         method: "POST",
         credentials: "same-origin",
         headers: { "content-type": "application/json", "x-csrf-token": m ? decodeURIComponent(m[1]) : "" },
-        body: JSON.stringify({ publicKey: publicKey })
+        body: JSON.stringify({ publicKey: fresh.publicKey, pqPublicKey: fresh.pqPublicKey })
       }).then(function (res) {
         if (!res.ok) throw new Error("Could not register the key (HTTP " + res.status + ").");
         save(secretKey, false);

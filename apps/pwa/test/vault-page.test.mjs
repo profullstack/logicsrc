@@ -23,7 +23,7 @@ async function migrate() {
     await db.execute("DROP SCHEMA public CASCADE");
     await db.execute("CREATE SCHEMA public");
   }
-  for (const file of ["001_auth.sql", "002_credshare.sql", "005_machine_keys.sql", "007_hardening.sql"]) {
+  for (const file of ["001_auth.sql", "002_credshare.sql", "005_machine_keys.sql", "007_hardening.sql", "016_pq_identity_keys.sql"]) {
     const sql = readFileSync(join(here, "..", "src", isPostgres ? "migrations-pg" : "migrations", file), "utf8");
     for (const statement of sql.split(/;\s*$/m).map((s) => s.trim()).filter(Boolean)) {
       await db.execute(statement);
@@ -148,7 +148,11 @@ test("bulk unlock is one identity-key form and warns that all accessible values 
 test("bulk unlock fetches existing encrypted grants and does not persist the key", () => {
   const script = readFileSync(join(here, "..", "public", "vault-bulk.js"), "utf8");
   assert.match(script, /\/api\/credshare\/me\/grants/);
-  assert.match(script, /crypto_box_seal_open/);
+  // Grants open through the shared helper, which handles both wrap formats.
+  assert.match(script, /ID\.openGrant\(/);
+  const helper = readFileSync(join(here, "..", "public", "identity-key.js"), "utf8");
+  assert.match(helper, /crypto_box_seal_open/);
+  assert.match(helper, /crypto_kem_xwing_dec/);
   assert.match(script, /crypto_secretbox_open_easy/);
   assert.match(script, /cache: "no-store"/);
   assert.doesNotMatch(script, /localStorage|sessionStorage/);

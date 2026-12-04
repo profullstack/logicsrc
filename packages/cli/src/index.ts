@@ -41,7 +41,7 @@ import { registerPasswdCommand } from "./passwd.js";
 import { sshAgentAction, sshListAction, sshPullAction, sshPushAction } from "./ssh.js";
 import { credentialsRotateAction } from "./rotate.js";
 import { teamsQueueDueAction, teamsRotateFromQueue, teamsRotateKeysAction, teamsRotationAction, teamsRotationApproveAction, teamsRotationSetAction } from "./rotate-keys.js";
-import { teamsAuditAction, teamsKeyImportAction, teamsRekeyAction, teamsRotateIdentityAction } from "./hardening.js";
+import { teamsAuditAction, teamsKeyImportAction, teamsPqUpgradeAction, teamsRekeyAction, teamsRotateIdentityAction } from "./hardening.js";
 import { teamsCleanAction } from "./vault-clean.js";
 import { boards, tasks } from "./fixtures.js";
 import { print, type OutputFormat } from "./format.js";
@@ -751,6 +751,7 @@ Quick start (<team> is e.g. profullstack; see yours with "logicsrc teams list"):
   logicsrc teams members <team>                            members + key fingerprints (pinned on first use)
   logicsrc teams audit <team> [project] [env]              who read what, from where
   logicsrc teams rotate-identity                           new identity key, grants re-sealed
+  logicsrc teams pq-upgrade                                add a post-quantum key, grants re-sealed (--status to check)
   logicsrc teams rekey <team> --all                        new vault keys, values re-encrypted
   logicsrc teams rotation <team>                           how each secret is rotated (agents: --format json)
   logicsrc teams rotate-keys <team> [project] [env]        rotate values (dry run; --approve to write)
@@ -1116,6 +1117,27 @@ with: logicsrc teams rekey <team> --all
 Other machines then import the new key: logicsrc teams key | ssh other 'logicsrc teams key --import'`
   )
   .action((options) => teamsRotateIdentityAction({ format: options.format as OutputFormat }));
+
+teams
+  .command("pq-upgrade")
+  .option("--status", "Only report: is a post-quantum key registered, and how many of your grants use it")
+  .option("--format <format>", "table, json, or markdown", "table")
+  .description("Add a post-quantum key to your identity and re-seal your vault grants in the hybrid X25519 + ML-KEM-768 wrap.")
+  .addHelpText(
+    "after",
+    `
+A vault key used to be sealed to each member with X25519 alone, which a large
+quantum computer breaks. After this, your grants need a second, post-quantum
+secret (X-Wing: X25519 + ML-KEM-768, FIPS 203) to open as well.
+
+Run it on the machine that holds your identity. The previous identity.json is
+copied aside first. Then:
+  logicsrc teams key | ssh other 'logicsrc teams key --import'   other machines need the full key
+  logicsrc teams rekey <team> --all                              new vault keys, so an old recorded grant opens nothing
+
+New identities and machine keys get a post-quantum key without this command.`
+  )
+  .action((options) => teamsPqUpgradeAction({ status: Boolean(options.status), format: options.format as OutputFormat }));
 
 teams
   .command("rekey")

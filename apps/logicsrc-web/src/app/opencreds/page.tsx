@@ -257,7 +257,9 @@ export default function OpenCredsPage(): ReactNode {
           <div style={card}>
             <strong style={mono}>team</strong>
             <p style={{ margin: "0.35rem 0 0", color: "#41505d" }}>
-              The vault key is random and sealed to each member&rsquo;s X25519 public key. The server
+              The vault key is random and sealed to each member&rsquo;s X25519 public key, and since
+              December 2026 also under a post-quantum key (X-Wing: X25519 + ML-KEM-768), so opening
+              it takes both. The server
               holds one wrapped key per member and never the key itself; granting access is an
               existing member unwrapping and re-sealing. This is the scheme{" "}
               <code style={mono}>logicsrc credentials</code> already implements — OpenCreds adds only

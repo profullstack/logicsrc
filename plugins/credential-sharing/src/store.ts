@@ -128,7 +128,7 @@ export function createFileCredentialStore(baseDir = defaultCredentialHome()): Cr
       const dek = await generateVaultKey();
       const file: SealedVaultFile = {
         version: 2,
-        wrappedKey: await wrapVaultKey(dek, identity.keys.publicKey),
+        wrappedKey: await wrapVaultKey(dek, identity.keys),
         sealed: await encryptValue(JSON.stringify(preImage), dek)
       };
       writeFileSync(join(dirs.vault, `${runId}.json`), JSON.stringify(file, null, 2), { mode: 0o600 });

@@ -139,6 +139,7 @@ appGrantsRouter.get("/grant", requireAuth, async (req, res) => {
 </main>
 <script src="/vendor/libsodium.js" defer></script>
 <script src="/vendor/libsodium-wrappers.js" defer></script>
+<script src="/identity-key.js" defer></script>
 <script type="module" src="/app-grant.js"></script>`;
   res.type("html").send(page({ title: `LogicSRC ▸ ${manifest.app_name} wants keys`, body }));
 });

@@ -116,7 +116,7 @@ function machineKeysCard({ machineKeys, team, parts }) {
     const state = k.granted
       ? `<span class="pill on">granted</span> <button class="btn compact danger" type="button" data-action="revoke-key" data-key-id="${esc(k.id)}">Revoke</button>`
       : k.publicKey
-        ? `<button class="btn compact" type="button" data-action="grant-key" data-key-id="${esc(k.id)}" data-key-public="${esc(k.publicKey)}" data-key-name="${esc(k.name)}" disabled title="Unlock with your key first">Grant</button>`
+        ? `<button class="btn compact" type="button" data-action="grant-key" data-key-id="${esc(k.id)}" data-key-public="${esc(k.publicKey)}" data-key-pq-public="${esc(k.pqPublicKey || "")}" data-key-name="${esc(k.name)}" disabled title="Unlock with your key first">Grant</button>`
         : `<span class="pill warn">not used yet</span> <span class="faint" style="font-size:.74rem">run one command with the key on the box first</span>`;
     return `<tr><td><code>${esc(k.name)}</code> <span class="faint">${esc(k.prefix)}…</span></td><td>${k.readOnly ? "read-only" : "read-write"}</td><td><div class="member-actions">${state}</div></td></tr>`;
   }).join("");
@@ -152,5 +152,6 @@ export function vaultPageBody({ team, vault, secrets, hasGrant, publicKey, email
   </main>
   <script src="/vendor/libsodium.js" defer></script>
   <script src="/vendor/libsodium-wrappers.js" defer></script>
+  <script src="/identity-key.js" defer></script>
   <script src="/vault.js" defer></script>`;
 }

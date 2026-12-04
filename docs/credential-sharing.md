@@ -241,7 +241,7 @@ passing `.env` files over chat. It is addressed as `team:<team-slug>/<vault-name
 The server (`commandboard-api`, routes under `/api/credshare`) is a **zero-knowledge
 relay for secret values**. It stores only:
 
-- member identity **public keys** (X25519),
+- member identity **public keys** (X25519, plus a post-quantum X-Wing key; see below),
 - the vault **data-encryption key (DEK) sealed to each member's public key**
   (`crypto_box_seal`), one wrapped copy per member,
 - secret **ciphertext + nonce** (`crypto_secretbox`), plus a salted fingerprint
@@ -251,6 +251,45 @@ Plaintext secret values and the raw DEK never leave a member's machine. Granting
 teammate access = an existing member unwraps the DEK with their private key and
 re-wraps (seals) it to the new member's public key. The private key lives only in
 `~/.config/logicsrc/identity.json` (mode 0600) and is never uploaded.
+
+### Post-quantum grants (CLI 0.19.0)
+
+Secret values were already encrypted with a 256-bit symmetric key
+(XSalsa20-Poly1305), which a quantum computer does not meaningfully weaken. The
+exposed part was the wrap: a DEK sealed with X25519 alone can be recorded today
+and opened once a large quantum computer exists.
+
+An identity now also holds a **post-quantum keypair**: X-Wing, the hybrid of
+X25519 and ML-KEM-768 (FIPS 203) that libsodium ships. When a member has one,
+their copy of the DEK is wrapped twice and needs **both** secret keys to open:
+
+```
+inner   = crypto_box_seal(DEK, identity X25519 public key)
+ct, ss  = X-Wing.encapsulate(post-quantum public key)
+key     = BLAKE2b-256("logicsrc/wrap/pq1" || ss || ct || pqPublic || identityPublic)
+wrapped = "pq1." + base64(ct || nonce || secretbox(inner, nonce, key))
+```
+
+The inner layer keeps the grant bound to the X25519 key teammates pin, so a
+server that swaps in its own post-quantum key gains nothing. A member with no
+post-quantum key still gets the plain sealed box, and old grants still open.
+
+- **New identities and machine keys** get a post-quantum key automatically.
+- **An existing identity** adds one with `logicsrc teams pq-upgrade`, which
+  re-seals every grant the member holds. It is explicit because other copies of
+  the identity (a second machine, a key pasted into the web app) then need the
+  full key: `logicsrc teams key` prints both halves, `logicsrc teams key
+  --import` reads them.
+- **Then re-key** (`logicsrc teams rekey <team> --all`). The upgrade re-seals the
+  *same* vault keys; a grant someone recorded earlier still wraps them under
+  X25519 alone. A re-key issues new vault keys, so that recording opens nothing.
+- `logicsrc teams pq-upgrade --status` reports how many of your grants are hybrid.
+
+What this does not do: a secret **value** captured from an old database copy
+together with its old grant stays as exposed as it was. Rotate values that
+must stay secret for years (`logicsrc teams rotate-keys`). Signatures elsewhere
+in LogicSRC (Ed25519) are not part of this change; they cannot be forged
+retroactively, so they are a later migration.
 
 ### CLI
 

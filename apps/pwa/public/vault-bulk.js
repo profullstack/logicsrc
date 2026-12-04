@@ -21,15 +21,11 @@
 
   function say(message) { status.textContent = message || ""; }
 
+  // Parsing and the grant crypto (both wrap formats) live in identity-key.js.
+  var ID = window.logicsrcIdentity;
   function parseKey(raw) {
-    var text = String(raw || "").trim();
-    if (text.charAt(0) === "{") {
-      var json;
-      try { json = JSON.parse(text); } catch (_) { throw new Error("That looks like JSON but does not parse."); }
-      text = (json.keys && json.keys.secretKey) || json.secretKey || "";
-      if (!text) throw new Error("No keys.secretKey in that JSON.");
-    }
-    return text.replace(/^["']|["']$/g, "").replace(/\s+/g, "");
+    if (!ID) throw new Error("The crypto library did not load. Reload the page.");
+    return ID.parse(raw);
   }
 
   function getJSON(url, signal) {
@@ -128,12 +124,10 @@
     var sk;
     var pk;
     try {
-      try { sk = na.from_base64(secretKeyB64, V); }
-      catch (_) { throw new Error("That is not a base64 identity key."); }
-      if (sk.length !== na.crypto_box_SECRETKEYBYTES) {
-        throw new Error("That key is " + sk.length + " bytes; an identity key is " + na.crypto_box_SECRETKEYBYTES + ".");
-      }
-      pk = na.crypto_scalarmult_base(sk);
+      var id = ID.split(na, secretKeyB64);
+      sk = id.sk;
+      pk = id.pk;
+      var pqLocked = 0;
 
       var me = await getJSON("/api/credshare/me", signal);
       var registered = me.user && me.user.publicKey;
@@ -162,8 +156,9 @@
           var dek = null;
           try {
             try {
-              dek = na.crypto_box_seal_open(na.from_base64(grant.wrappedDek, V), pk, sk);
-            } catch (_) {
+              dek = ID.openGrant(na, grant.wrappedDek, id);
+            } catch (err) {
+              if (err && err.code === "pq_key_missing") pqLocked++;
               failedVaults++;
               finished++;
               progress.textContent = "Opening vault " + finished + " of " + grants.length + "…";
@@ -196,6 +191,9 @@
 
       await Promise.all(Array.from({ length: Math.min(6, grants.length) }, worker));
       if (signal.aborted) return { cancelled: true, records: [] };
+      if (!opened && pqLocked) {
+        throw new Error("Your vaults are sealed with post-quantum encryption and the key you pasted is the older, shorter one. Run `logicsrc teams key` again (CLI 0.19.0 or later) on the machine that upgraded and paste the full key.");
+      }
       out.sort(function (a, b) {
         return a.team.localeCompare(b.team) || a.vault.localeCompare(b.vault) || a.name.localeCompare(b.name);
       });
@@ -203,6 +201,7 @@
     } finally {
       zero(na, pk);
       zero(na, sk);
+      if (id && id.pq) zero(na, id.pq);
     }
   }
 

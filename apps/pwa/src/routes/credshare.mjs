@@ -87,6 +87,22 @@ async function publicKeyFor(userId) {
   return r?.public_key ?? null;
 }
 
+/** Both halves of a person's identity: the X25519 key and the post-quantum (X-Wing) one, if any. */
+async function identityKeysFor(userId) {
+  const r = await get(`SELECT public_key, pq_public_key FROM credshare_keys WHERE user_id = ?`, [userId]);
+  return { publicKey: r?.public_key ?? null, pqPublicKey: r?.pq_public_key ?? null };
+}
+
+// X-Wing (X25519 + ML-KEM-768) public keys are 1216 bytes. The server never uses
+// one; it only refuses to store something no client could seal to.
+const PQ_PUBLIC_KEY_BYTES = 1216;
+function isValidPqPublicKey(b64) {
+  try { return typeof b64 === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(b64) && Buffer.from(b64, "base64").length === PQ_PUBLIC_KEY_BYTES; } catch { return false; }
+}
+
+/** A grant in the post-quantum wrap (see plugins/credential-sharing/src/crypto.ts). */
+const isPqWrapped = (wrappedDek) => typeof wrappedDek === "string" && wrappedDek.startsWith("pq1.");
+
 /** The audit row for an event, as a batch statement (so it can ride in a transaction). */
 function auditStatement(ev) {
   const { ip, userAgent } = requestOriginInfo(ev.req);
@@ -125,21 +141,34 @@ function keyInfo(key, teamSlug = null) {
 credshareRouter.post("/api/credshare/keys", api(async (req, res, user, key) => {
   const publicKey = req.body?.publicKey;
   if (typeof publicKey !== "string" || !publicKey) return res.status(422).json({ error: "Expected { publicKey }." });
+  // Optional: the post-quantum half of the identity (clients before 2026-12 send none).
+  const pqIn = req.body?.pqPublicKey;
+  if (pqIn !== undefined && pqIn !== null && !isValidPqPublicKey(pqIn)) {
+    return res.status(422).json({ error: "pqPublicKey must be a base64 X-Wing public key (1216 bytes)." });
+  }
+  const pqPublicKey = pqIn || null;
   if (isMachine(key)) {
     // A machine key registers ITS OWN identity, on its own row. It never
     // touches the person's credshare_keys entry. Replacing a different key
     // drops this key's grants: they were sealed to the old key and cannot be
     // opened with the new one, so keeping them would only hide the breakage.
+    // The same goes for replacing a post-quantum key with a different one;
+    // ADDING one to a key that had none drops nothing (its grants still open).
+    const keyChanged = Boolean(key.public_key && key.public_key !== publicKey);
+    const pqChanged = Boolean(pqPublicKey && key.pq_public_key && key.pq_public_key !== pqPublicKey);
     let dropped = 0;
-    if (key.public_key && key.public_key !== publicKey) {
+    if (keyChanged || pqChanged) {
       dropped = Number((await get(`SELECT COUNT(*) AS n FROM credshare_key_grants WHERE api_key_id = ?`, [key.id]))?.n || 0);
       await run(`DELETE FROM credshare_key_grants WHERE api_key_id = ?`, [key.id]);
     }
-    if (key.public_key !== publicKey) {
-      await run(`UPDATE api_keys SET public_key = ? WHERE id = ?`, [publicKey, key.id]);
-      await audit({ req, teamId: key.team_id, actorUserId: user.id, actorKeyId: key.id, action: "key:register", keyName: key.name });
+    // A new X25519 key from an old client carries no post-quantum key: clear the
+    // stale one rather than leave teammates sealing to a secret that is gone.
+    const nextPq = pqPublicKey ?? (keyChanged ? null : key.pq_public_key ?? null);
+    if (key.public_key !== publicKey || (key.pq_public_key ?? null) !== nextPq) {
+      await run(`UPDATE api_keys SET public_key = ?, pq_public_key = ? WHERE id = ?`, [publicKey, nextPq, key.id]);
+      await audit({ req, teamId: key.team_id, actorUserId: user.id, actorKeyId: key.id, action: key.public_key === publicKey ? "key:register:pq" : "key:register", keyName: key.name });
     }
-    return res.json({ email: user.email, publicKey, keyId: key.id, droppedGrants: dropped });
+    return res.json({ email: user.email, publicKey, pqPublicKey: nextPq, keyId: key.id, droppedGrants: dropped });
   }
   // A person's identity key is registered ONCE. Replacing it used to be "last
   // login wins", so anyone holding a stolen lsk_ token could swap in their own
@@ -147,8 +176,12 @@ credshareRouter.post("/api/credshare/keys", api(async (req, res, user, key) => {
   // it changes only through POST /keys/rotate, which needs proof of the current
   // secret key, or a reset from a signed-in browser (Settings), which drops
   // every grant sealed to the old key.
-  const current = await publicKeyFor(user.id);
-  if (current === publicKey) return res.json({ email: user.email, publicKey, fingerprint: keyFingerprint(publicKey) });
+  const { publicKey: current, pqPublicKey: currentPq } = await identityKeysFor(user.id);
+  // Already registered: a post-quantum key sent here is NOT attached. Adding one
+  // to an existing identity needs proof of the current secret key (POST
+  // /keys/pq); otherwise a stolen token could attach a key and make every later
+  // grant to this person unopenable.
+  if (current === publicKey) return res.json({ email: user.email, publicKey, pqPublicKey: currentPq, fingerprint: keyFingerprint(publicKey) });
   if (!isValidPublicKey(publicKey)) return res.status(422).json({ error: "publicKey must be a base64 X25519 public key (32 bytes)." });
   if (current) {
     return res.status(409).json({
@@ -161,12 +194,69 @@ credshareRouter.post("/api/credshare/keys", api(async (req, res, user, key) => {
     });
   }
   const now = Date.now();
-  await run(`INSERT INTO credshare_keys (user_id, public_key, updated_at) VALUES (?,?,?) ON CONFLICT(user_id) DO NOTHING`, [user.id, publicKey, now]);
+  await run(`INSERT INTO credshare_keys (user_id, public_key, pq_public_key, updated_at) VALUES (?,?,?,?) ON CONFLICT(user_id) DO NOTHING`, [user.id, publicKey, pqPublicKey, now]);
   for (const teamId of await activeTeamIds(user.id)) {
     await audit({ req, teamId, actorUserId: user.id, action: "identity:register", fingerprint: keyFingerprint(publicKey) });
   }
-  res.json({ email: user.email, publicKey, fingerprint: keyFingerprint(publicKey) });
+  const stored = await identityKeysFor(user.id);
+  res.json({ email: user.email, publicKey: stored.publicKey ?? publicKey, pqPublicKey: stored.pqPublicKey, fingerprint: keyFingerprint(stored.publicKey ?? publicKey) });
 }, { machine: "register" }));
+
+// Add a post-quantum (X-Wing) public key to an identity that already exists,
+// with the caller's vault grants re-sealed in the hybrid wrap, in ONE
+// transaction. Behind the same challenge as a rotation: the X25519 identity key
+// is unchanged, so teammates' pinned fingerprints stay valid.
+//
+// Idempotent for the same key (a second run re-seals grants made since by
+// teammates on older clients). A DIFFERENT key is refused: it would strand
+// every hybrid grant already sealed to the first. That change goes through
+// POST /keys/rotate, which replaces both halves and every grant together.
+credshareRouter.post("/api/credshare/keys/pq", api(async (req, res, user) => {
+  const { pqPublicKey, challengeId, answer } = req.body || {};
+  const grantsIn = Array.isArray(req.body?.grants) ? req.body.grants : [];
+  if (!isValidPqPublicKey(pqPublicKey) || typeof challengeId !== "string" || typeof answer !== "string") {
+    return res.status(422).json({ error: "Expected { pqPublicKey, challengeId, answer, grants?: [{ vaultId, wrappedDek }] }." });
+  }
+  const { publicKey: current, pqPublicKey: currentPq } = await identityKeysFor(user.id);
+  if (!current) return res.status(409).json({ error: "No identity key is registered yet. Run: logicsrc login", code: "no_identity_key" });
+  const now = Date.now();
+  const ch = await get(`SELECT * FROM credshare_key_challenges WHERE id = ? AND user_id = ?`, [challengeId, user.id]);
+  const valid = ch && !ch.used_at && Number(ch.expires_at) > now && ch.public_key === current && ch.answer_hash === sha256(answer);
+  if (ch) await run(`UPDATE credshare_key_challenges SET used_at = ? WHERE id = ?`, [now, ch.id]);
+  if (!valid) {
+    for (const teamId of await activeTeamIds(user.id)) {
+      await audit({ req, teamId, actorUserId: user.id, action: "identity:pq:denied", fingerprint: keyFingerprint(current) });
+    }
+    return res.status(403).json({ error: "Proof of the current identity key failed (wrong, expired or reused challenge). Run this from the machine that holds the current key.", code: "bad_challenge" });
+  }
+  if (currentPq && currentPq !== pqPublicKey) {
+    return res.status(409).json({
+      error: "This account already has a different post-quantum key, registered from another machine. Import the full identity here (there: logicsrc teams key; here: logicsrc teams key --import), or replace both halves with: logicsrc teams rotate-identity",
+      code: "pq_key_mismatch"
+    });
+  }
+
+  const heldIds = new Set((await all(`SELECT vault_id FROM credshare_vault_grants WHERE user_id = ?`, [user.id])).map((g) => g.vault_id));
+  const byVault = new Map();
+  for (const g of grantsIn) {
+    if (!g || typeof g.vaultId !== "string" || !isPqWrapped(g.wrappedDek)) {
+      return res.status(422).json({ error: "Each grant needs { vaultId, wrappedDek } in the post-quantum wrap." });
+    }
+    if (!heldIds.has(g.vaultId)) return res.status(409).json({ error: `You hold no grant on vault ${g.vaultId}. Re-read your grants and retry.`, code: "grants_changed" });
+    byVault.set(g.vaultId, g.wrappedDek);
+  }
+
+  const statements = [];
+  for (const [vaultId, wrappedDek] of byVault) {
+    statements.push({ sql: `UPDATE credshare_vault_grants SET wrapped_dek = ? WHERE vault_id = ? AND user_id = ?`, args: [wrappedDek, vaultId, user.id] });
+  }
+  statements.push({ sql: `UPDATE credshare_keys SET pq_public_key = ?, updated_at = ? WHERE user_id = ? AND public_key = ?`, args: [pqPublicKey, now, user.id, current] });
+  for (const teamId of await activeTeamIds(user.id)) {
+    statements.push(auditStatement({ req, teamId, actorUserId: user.id, action: currentPq ? "identity:pq:reseal" : "identity:pq:register", fingerprint: keyFingerprint(current), at: now }));
+  }
+  await batch(statements);
+  res.json({ ok: true, pqPublicKey, fingerprint: keyFingerprint(current), regranted: byVault.size });
+}));
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
@@ -204,6 +294,13 @@ credshareRouter.post("/api/credshare/keys/rotate", api(async (req, res, user) =>
   if (!isValidPublicKey(publicKey) || typeof challengeId !== "string" || typeof answer !== "string" || !grantsIn) {
     return res.status(422).json({ error: "Expected { publicKey, challengeId, answer, grants: [{ vaultId, wrappedDek }] }." });
   }
+  // The new identity's post-quantum half. A client from before 2026-12 sends
+  // none, and the old one is then cleared: its secret belonged to the identity
+  // being replaced, and the re-sealed grants do not use it.
+  const nextPq = req.body?.pqPublicKey ?? null;
+  if (nextPq !== null && !isValidPqPublicKey(nextPq)) {
+    return res.status(422).json({ error: "pqPublicKey must be a base64 X-Wing public key (1216 bytes)." });
+  }
   const current = await publicKeyFor(user.id);
   if (!current) return res.status(409).json({ error: "No identity key is registered yet.", code: "no_identity_key" });
   const now = Date.now();
@@ -238,12 +335,12 @@ credshareRouter.post("/api/credshare/keys/rotate", api(async (req, res, user) =>
   for (const [vaultId, wrappedDek] of byVault) {
     statements.push({ sql: `UPDATE credshare_vault_grants SET wrapped_dek = ? WHERE vault_id = ? AND user_id = ?`, args: [wrappedDek, vaultId, user.id] });
   }
-  statements.push({ sql: `UPDATE credshare_keys SET public_key = ?, updated_at = ? WHERE user_id = ?`, args: [publicKey, now, user.id] });
+  statements.push({ sql: `UPDATE credshare_keys SET public_key = ?, pq_public_key = ?, updated_at = ? WHERE user_id = ?`, args: [publicKey, nextPq, now, user.id] });
   for (const teamId of await activeTeamIds(user.id)) {
     statements.push(auditStatement({ req, teamId, actorUserId: user.id, action: "identity:rotate", keyName: keyFingerprint(current), fingerprint: keyFingerprint(publicKey), at: now }));
   }
   await batch(statements);
-  res.json({ ok: true, publicKey, fingerprint: keyFingerprint(publicKey), previousFingerprint: keyFingerprint(current), regranted: byVault.size });
+  res.json({ ok: true, publicKey, pqPublicKey: nextPq, fingerprint: keyFingerprint(publicKey), previousFingerprint: keyFingerprint(current), regranted: byVault.size });
 }));
 
 /** Every vault grant the caller holds (for re-sealing them during an identity rotation). */
@@ -259,18 +356,18 @@ credshareRouter.get("/api/credshare/me", api(async (_req, res, user, key) => {
   if (isMachine(key)) {
     const teams = await all(`SELECT t.id, t.slug, t.name FROM credshare_teams t JOIN credshare_members m ON m.team_id = t.id WHERE m.user_id = ? AND m.status = 'active' AND t.id = ?`, [user.id, key.team_id]);
     const team = await get(`SELECT slug FROM credshare_teams WHERE id = ?`, [key.team_id]);
-    return res.json({ user: { id: user.id, email: user.email, publicKey: key.public_key ?? null }, teams, key: keyInfo(key, team?.slug ?? null) });
+    return res.json({ user: { id: user.id, email: user.email, publicKey: key.public_key ?? null, pqPublicKey: key.pq_public_key ?? null }, teams, key: keyInfo(key, team?.slug ?? null) });
   }
   const teams = await all(`SELECT t.id, t.slug, t.name FROM credshare_teams t JOIN credshare_members m ON m.team_id = t.id WHERE m.user_id = ? AND m.status = 'active'`, [user.id]);
-  res.json({ user: { id: user.id, email: user.email, publicKey: await publicKeyFor(user.id) }, teams, key: keyInfo(key) });
+  res.json({ user: { id: user.id, email: user.email, ...(await identityKeysFor(user.id)) }, teams, key: keyInfo(key) });
 }, { machine: "read" }));
 
 credshareRouter.get("/api/credshare/users", api(async (req, res) => {
   const email = norm(req.query.email);
   if (!email) return res.status(422).json({ error: "Expected ?email=" });
   const u = await get(`SELECT id FROM users WHERE email = ?`, [email]);
-  const publicKey = u ? await publicKeyFor(u.id) : null;
-  res.json({ email, userId: u?.id ?? null, publicKey, fingerprint: keyFingerprint(publicKey) });
+  const { publicKey, pqPublicKey } = u ? await identityKeysFor(u.id) : { publicKey: null, pqPublicKey: null };
+  res.json({ email, userId: u?.id ?? null, publicKey, pqPublicKey, fingerprint: keyFingerprint(publicKey) });
 }));
 
 // ---- teams / members / invites ----
@@ -298,8 +395,8 @@ credshareRouter.get("/api/credshare/teams/:slug/members", api(async (req, res, u
   const rows = await all(`SELECT * FROM credshare_members WHERE team_id = ? ORDER BY created_at`, [ctx.team.id]);
   const members = [];
   for (const m of rows) {
-    const publicKey = m.user_id ? await publicKeyFor(m.user_id) : null;
-    members.push({ id: m.id, email: m.email, role: m.role, status: m.status, hasPublicKey: Boolean(publicKey), publicKey, fingerprint: keyFingerprint(publicKey), joinedAt: m.joined_at });
+    const { publicKey, pqPublicKey } = m.user_id ? await identityKeysFor(m.user_id) : { publicKey: null, pqPublicKey: null };
+    members.push({ id: m.id, email: m.email, role: m.role, status: m.status, hasPublicKey: Boolean(publicKey), publicKey, pqPublicKey, fingerprint: keyFingerprint(publicKey), joinedAt: m.joined_at });
   }
   res.json({ members });
 }));
@@ -471,20 +568,23 @@ credshareRouter.get("/api/credshare/vaults/:id/grant", api(async (req, res, user
 
 credshareRouter.get("/api/credshare/vaults/:id/grants", api(async (req, res, user) => {
   const vault = await vaultCtx(res, req.params.id, user.id); if (!vault) return;
-  const granted = new Set((await all(`SELECT user_id FROM credshare_vault_grants WHERE vault_id = ?`, [vault.id])).map((r) => r.user_id));
+  const granted = new Map((await all(`SELECT user_id, wrapped_dek FROM credshare_vault_grants WHERE vault_id = ?`, [vault.id])).map((r) => [r.user_id, r.wrapped_dek]));
   const members = await all(`SELECT * FROM credshare_members WHERE team_id = ?`, [vault.team_id]);
   const grants = [];
   for (const m of members) {
     // The public key is included so a client can re-seal the vault key to every
     // member in one pass (see rekey). Public keys are public by construction --
     // they exist to be sealed against -- and this route is already member-only.
-    const publicKey = m.user_id ? await publicKeyFor(m.user_id) : null;
+    const { publicKey, pqPublicKey } = m.user_id ? await identityKeysFor(m.user_id) : { publicKey: null, pqPublicKey: null };
+    const hasAccess = Boolean(m.user_id && granted.has(m.user_id));
     grants.push({
       email: m.email,
       publicKey,
+      pqPublicKey,
       status: m.status,
       hasPublicKey: Boolean(publicKey),
-      hasAccess: Boolean(m.user_id && granted.has(m.user_id))
+      hasAccess,
+      pqWrapped: hasAccess && isPqWrapped(granted.get(m.user_id))
     });
   }
   res.json({ grants });
@@ -643,7 +743,7 @@ credshareRouter.post("/api/credshare/vaults/:id/grants", api(async (req, res, us
 credshareRouter.get("/api/credshare/vaults/:id/key-grants", api(async (req, res, user) => {
   const vault = await vaultCtx(res, req.params.id, user.id); if (!vault) return;
   const rows = await all(
-    `SELECT g.api_key_id, g.created_at, k.name, k.prefix, k.public_key, k.read_only, k.expires_at, u.email AS owner
+    `SELECT g.api_key_id, g.created_at, g.wrapped_dek, k.name, k.prefix, k.public_key, k.pq_public_key, k.read_only, k.expires_at, u.email AS owner
        FROM credshare_key_grants g
        JOIN api_keys k ON k.id = g.api_key_id
        LEFT JOIN users u ON u.id = k.user_id
@@ -658,6 +758,8 @@ credshareRouter.get("/api/credshare/vaults/:id/key-grants", api(async (req, res,
       prefix: r.prefix,
       owner: r.owner ?? null,
       publicKey: r.public_key ?? null,
+      pqPublicKey: r.pq_public_key ?? null,
+      pqWrapped: isPqWrapped(r.wrapped_dek),
       readOnly: Number(r.read_only) === 1,
       expiresAt: r.expires_at == null ? null : Number(r.expires_at),
       grantedAt: Number(r.created_at)
