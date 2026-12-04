@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import {
   TeamApiError,
   checkAndPinKey,
@@ -7,9 +7,12 @@ import {
   fingerprintValue,
   fingerprintsEqual,
   generateIdentityKeyPair,
+  generatePqKeyPair,
   identityPath,
+  isPqWrapped,
   keyFingerprint,
   planVaultRekey,
+  pqPublicKeyForSecret,
   publicKeyForSecret,
   readIdentity,
   repinKey,
@@ -17,10 +20,11 @@ import {
   saveIdentity,
   unwrapVaultKey,
   wrapVaultKey,
+  type IdentityKeyPair,
   type RemoteVault,
   type TeamClient
 } from "@logicsrc/plugin-credential-sharing";
-import { authedClient, splitVaultName, vaultName } from "./teams.js";
+import { authedClient, parseIdentitySecret, splitVaultName, vaultName } from "./teams.js";
 import { print, type OutputFormat } from "./format.js";
 
 /**
@@ -43,14 +47,139 @@ function personClient() {
 }
 
 /** The server's key must be the one this machine holds, or nothing here can work. */
-async function assertLocalKeyIsRegistered(client: TeamClient, publicKey: string): Promise<void> {
+async function assertLocalKeyIsRegistered(client: TeamClient, keys: IdentityKeyPair): Promise<void> {
   const me = await client.me();
-  if (me.user.publicKey !== publicKey) {
+  if (me.user.publicKey !== keys.publicKey) {
     throw new Error(
-      `This machine's identity key (${keyFingerprint(publicKey)}) is not the one registered for ${me.user.email} (${keyFingerprint(me.user.publicKey) ?? "none"}). ` +
+      `This machine's identity key (${keyFingerprint(keys.publicKey)}) is not the one registered for ${me.user.email} (${keyFingerprint(me.user.publicKey) ?? "none"}). ` +
         "Run this on the machine that holds the registered key, or import it here: logicsrc teams key --import"
     );
   }
+  // Half an identity cannot open post-quantum grants, and re-sealing from here
+  // would write this account's grants back in the weaker form.
+  if (me.user.pqPublicKey && (!keys.pqSecretKey || keys.pqPublicKey !== me.user.pqPublicKey)) {
+    throw new Error(
+      `${me.user.email} has a post-quantum identity key registered, and this machine does not hold it. ` +
+        "Import the full identity from the machine that upgraded: there `logicsrc teams key`, here `logicsrc teams key --import`."
+    );
+  }
+}
+
+/**
+ * Copy identity.json aside before it is rewritten: identity.bak-001.json, then
+ * -002, and so on, mode 0600. It holds secret keys, and a write that went wrong
+ * with no copy would cost every vault grant sealed to them.
+ */
+export function backupIdentityFile(file = identityPath()): string | null {
+  if (!existsSync(file)) return null;
+  const stem = file.replace(/\.json$/, "");
+  for (let n = 1; n < 1000; n++) {
+    const target = `${stem}.bak-${String(n).padStart(3, "0")}.json`;
+    if (existsSync(target)) continue;
+    copyFileSync(file, target);
+    chmodSync(target, 0o600);
+    return target;
+  }
+  throw new Error(`Too many identity backups beside ${file}; clear some out first.`);
+}
+
+// ------------------------------------------------------------------ pq-upgrade
+
+/**
+ * `logicsrc teams pq-upgrade`: give an existing identity a post-quantum key and
+ * re-seal every vault grant this account holds in the hybrid wrap.
+ *
+ * Explicit rather than automatic, because of what it does to other machines: a
+ * copy of this identity elsewhere (a second laptop, a key pasted into the web
+ * app) holds only the X25519 half and stops opening vaults until the full
+ * identity is imported there.
+ *
+ * It does NOT change the vault keys. A grant recorded before this ran still
+ * wraps the same vault key under X25519 alone, so finish with a re-key
+ * (`logicsrc teams rekey <team> --all`), which makes the recorded copy useless.
+ */
+export async function teamsPqUpgradeAction(options: { status?: boolean; format: OutputFormat }): Promise<void> {
+  const { client, identity } = personClient();
+  if (!identity.keys?.secretKey || (await publicKeyForSecret(identity.keys.secretKey)) !== identity.keys.publicKey) {
+    throw new Error(`${identityPath()} is missing or damaged; cannot prove the current key.`);
+  }
+  const me = await client.me();
+  if (me.user.publicKey !== identity.keys.publicKey) {
+    throw new Error(
+      `This machine's identity key (${keyFingerprint(identity.keys.publicKey)}) is not the one registered for ${me.user.email} (${keyFingerprint(me.user.publicKey) ?? "none"}). ` +
+        "Run this on the machine that holds the registered key, or import it here: logicsrc teams key --import"
+    );
+  }
+  if (me.user.pqPublicKey === undefined) {
+    throw new Error(`${resolveApiUrl(identity)} does not store post-quantum keys yet (it is running an older server). Nothing changed.`);
+  }
+  let keys: IdentityKeyPair = identity.keys;
+  if (me.user.pqPublicKey && (!keys.pqSecretKey || keys.pqPublicKey !== me.user.pqPublicKey)) {
+    throw new Error(
+      `${me.user.email} already has a post-quantum key, registered from another machine. Import the full identity here instead of making a second one: ` +
+        "there `logicsrc teams key`, here `logicsrc teams key --import`."
+    );
+  }
+
+  const count = (grants: Array<{ wrappedDek: string }>) => {
+    const pq = grants.filter((g) => isPqWrapped(g.wrappedDek)).length;
+    return { grants: grants.length, postQuantum: pq, classical: grants.length - pq };
+  };
+  if (options.status) {
+    const { grants } = await client.myGrants();
+    print({ email: me.user.email, postQuantumKey: me.user.pqPublicKey ? "registered" : "none", heldLocally: Boolean(keys.pqSecretKey), ...count(grants) }, options.format);
+    return;
+  }
+
+  if (!keys.pqSecretKey) {
+    keys = { ...keys, ...(await generatePqKeyPair()) };
+    // On disk (with the old file copied aside) BEFORE the server hears of it: a
+    // grant sealed to a key whose secret was lost could never be opened.
+    const backup = backupIdentityFile();
+    saveIdentity({ ...(readIdentity() ?? identity), keys });
+    if (backup) console.error(`Kept the previous identity file at ${backup} (0600).`);
+  }
+  if ((await pqPublicKeyForSecret(keys.pqSecretKey!)) !== keys.pqPublicKey) {
+    throw new Error(`${identityPath()} is damaged: its post-quantum public key does not match its secret key.`);
+  }
+
+  let regranted = 0;
+  let after: Array<{ wrappedDek: string }> = [];
+  for (let attempt = 1; ; attempt++) {
+    const { grants } = await client.myGrants();
+    const todo = grants.filter((g) => !isPqWrapped(g.wrappedDek));
+    const resealed: Array<{ vaultId: string; wrappedDek: string }> = [];
+    for (const g of todo) {
+      const dek = await unwrapVaultKey(g.wrappedDek, keys);
+      const wrappedDek = await wrapVaultKey(dek, keys);
+      // Open what we are about to hand over: it replaces the only copy we hold.
+      if ((await unwrapVaultKey(wrappedDek, keys)) !== dek) throw new Error(`The re-sealed grant for ${g.team}/${g.vault} did not open again. Nothing changed.`);
+      resealed.push({ vaultId: g.vaultId, wrappedDek });
+    }
+    const challenge = await client.identityChallenge();
+    const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, keys));
+    try {
+      const result = await client.registerPqKey({ pqPublicKey: keys.pqPublicKey!, challengeId: challenge.challengeId, answer, grants: resealed });
+      regranted = result.regranted;
+      break;
+    } catch (error) {
+      // A grant removed while we were re-sealing: read them again.
+      if (error instanceof TeamApiError && error.status === 409 && attempt < 3) { await sleep(500); continue; }
+      throw error;
+    }
+  }
+  after = (await client.myGrants()).grants;
+  const stored = readIdentity();
+  if (stored?.keys?.publicKey === keys.publicKey) saveIdentity({ ...stored, keys, pqRegistered: true });
+
+  console.error(`Post-quantum key registered for ${me.user.email}. Re-sealed ${regranted} vault grant(s) in the hybrid (X25519 + ML-KEM-768) wrap.`);
+  console.error(
+    "Next:\n" +
+      "  1. Other machines and browsers holding this identity now need the full key: here `logicsrc teams key`, there `logicsrc teams key --import` (or paste it on the vault page).\n" +
+      "  2. Re-key your vaults so a copy of an old grant opens nothing: logicsrc teams rekey <team> --all\n" +
+      "  3. Teammates and machine keys get post-quantum grants once they upgrade too (machine keys do on their next command, then re-key)."
+  );
+  print({ email: me.user.email, regranted, ...count(after) }, options.format);
 }
 
 // ------------------------------------------------------------- rotate-identity
@@ -60,9 +189,13 @@ export async function teamsRotateIdentityAction(options: { format: OutputFormat 
   if (!identity.keys?.secretKey || (await publicKeyForSecret(identity.keys.secretKey)) !== identity.keys.publicKey) {
     throw new Error(`${identityPath()} is missing or damaged; cannot prove the current key.`);
   }
-  await assertLocalKeyIsRegistered(client, identity.keys.publicKey);
+  await assertLocalKeyIsRegistered(client, identity.keys);
 
-  const next = await generateIdentityKeyPair();
+  // Only a server that stores post-quantum keys can be handed hybrid grants: an
+  // older one would keep the grants and forget the key that teammates need.
+  const pqReady = (await client.me()).user.pqPublicKey !== undefined;
+  const generated = await generateIdentityKeyPair();
+  const next = pqReady ? generated : { publicKey: generated.publicKey, secretKey: generated.secretKey };
   // Keep the new key on disk BEFORE the server switches to it: if this process
   // dies between the server's commit and the local write, the key is not lost.
   const pending = `${identityPath()}.next`;
@@ -74,12 +207,12 @@ export async function teamsRotateIdentityAction(options: { format: OutputFormat 
     const resealed: Array<{ vaultId: string; wrappedDek: string }> = [];
     for (const g of grants) {
       const dek = await unwrapVaultKey(g.wrappedDek, identity.keys);
-      resealed.push({ vaultId: g.vaultId, wrappedDek: await wrapVaultKey(dek, next.publicKey) });
+      resealed.push({ vaultId: g.vaultId, wrappedDek: await wrapVaultKey(dek, pqReady ? next : next.publicKey) });
     }
     const challenge = await client.identityChallenge();
     const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, identity.keys));
     try {
-      result = await client.rotateIdentity({ publicKey: next.publicKey, challengeId: challenge.challengeId, answer, grants: resealed });
+      result = await client.rotateIdentity({ publicKey: next.publicKey, ...(pqReady ? { pqPublicKey: next.pqPublicKey } : {}), challengeId: challenge.challengeId, answer, grants: resealed });
     } catch (error) {
       // A grant added or removed while we were re-sealing: read them again.
       if (error instanceof TeamApiError && error.status === 409 && attempt < 3) { await sleep(500); continue; }
@@ -114,13 +247,9 @@ export async function teamsRotateIdentityAction(options: { format: OutputFormat 
 export async function teamsKeyImportAction(options: { format: OutputFormat }): Promise<void> {
   const raw = readFileSync(0, "utf8").trim();
   if (!raw) throw new Error("Paste the identity secret key (or the whole identity.json) on stdin.");
-  let secretKey = raw;
-  if (raw.startsWith("{")) {
-    const parsed = JSON.parse(raw) as { keys?: { secretKey?: string }; secretKey?: string };
-    secretKey = parsed.keys?.secretKey ?? parsed.secretKey ?? "";
-  }
-  if (!/^[A-Za-z0-9+/]{43}=$/.test(secretKey)) throw new Error("That is not a base64 X25519 secret key.");
+  const { secretKey, pqSecretKey } = parseIdentitySecret(raw);
   const publicKey = await publicKeyForSecret(secretKey);
+  const pqPublicKey = pqSecretKey ? await pqPublicKeyForSecret(pqSecretKey) : undefined;
   const current = readIdentity();
   if (current?.apiToken) {
     const { client } = authedClient();
@@ -130,14 +259,29 @@ export async function teamsKeyImportAction(options: { format: OutputFormat }): P
         `That key (${keyFingerprint(publicKey)}) is not the one registered for ${me.user.email} (${keyFingerprint(me.user.publicKey)}). Nothing written.`
       );
     }
-    if (!me.user.publicKey) await client.uploadPublicKey(publicKey);
+    if (me.user.pqPublicKey && pqPublicKey && me.user.pqPublicKey !== pqPublicKey) {
+      throw new Error(`The post-quantum half of that key is not the one registered for ${me.user.email}. Nothing written.`);
+    }
+    if (me.user.pqPublicKey && !pqPublicKey) {
+      throw new Error(
+        `${me.user.email} has a post-quantum key registered, and what you pasted holds only the older half, so it could not open your vaults. ` +
+          "Print the full identity on the machine that has it (logicsrc teams key, CLI 0.19.0 or later) and paste that. Nothing written."
+      );
+    }
+    if (!me.user.publicKey) await client.uploadPublicKey(publicKey, pqPublicKey);
   }
   if (current?.keys?.secretKey && current.keys.publicKey !== publicKey && existsSync(identityPath())) {
     console.error(`Replacing this machine's previous identity key (${keyFingerprint(current.keys.publicKey)}).`);
   }
-  saveIdentity({ ...(current ?? { createdAt: new Date().toISOString() }), keys: { publicKey, secretKey } } as Parameters<typeof saveIdentity>[0]);
-  console.error(`Imported identity key ${keyFingerprint(publicKey)} into ${identityPath()} (0600).`);
-  print({ fingerprint: keyFingerprint(publicKey), file: identityPath() }, options.format);
+  // Never drop a post-quantum half this machine already holds for the same identity.
+  const kept = !pqSecretKey && current?.keys?.publicKey === publicKey && current.keys.pqSecretKey
+    ? { pqPublicKey: current.keys.pqPublicKey, pqSecretKey: current.keys.pqSecretKey }
+    : {};
+  const keys = { publicKey, secretKey, ...(pqSecretKey ? { pqPublicKey, pqSecretKey } : kept) };
+  backupIdentityFile();
+  saveIdentity({ ...(current ?? { createdAt: new Date().toISOString() }), keys } as Parameters<typeof saveIdentity>[0]);
+  console.error(`Imported identity key ${keyFingerprint(publicKey)}${keys.pqSecretKey ? " (with its post-quantum half)" : ""} into ${identityPath()} (0600).`);
+  print({ fingerprint: keyFingerprint(publicKey), postQuantum: Boolean(keys.pqSecretKey), file: identityPath() }, options.format);
 }
 
 // ----------------------------------------------------------------------- rekey
@@ -160,6 +304,9 @@ interface RekeyOutcome {
   repaired?: number;
   unreadable?: string[];
   keyVersion?: number;
+  /** Grants written in the post-quantum wrap, and in the plain X25519 one (holders with no post-quantum key yet). */
+  pq?: number;
+  classical?: number;
   note?: string;
 }
 
@@ -175,7 +322,7 @@ interface Retired {
  * key just before the re-key: re-seal it under the current key. Values never
  * change here (the fingerprint is checked both ways).
  */
-export async function verifyAndRepair(client: TeamClient, identityKeys: { publicKey: string; secretKey: string }, retired: Retired) {
+export async function verifyAndRepair(client: TeamClient, identityKeys: IdentityKeyPair, retired: Retired) {
   const { wrappedDek, keyVersion } = await client.getMyGrant(retired.vaultId);
   const dek = await unwrapVaultKey(wrappedDek, identityKeys);
   const { secrets } = await client.listSecrets(retired.vaultId);
@@ -204,7 +351,7 @@ export async function verifyAndRepair(client: TeamClient, identityKeys: { public
 
 async function rekeyOne(
   client: TeamClient,
-  identity: { email: string; keys: { publicKey: string; secretKey: string } },
+  identity: { email: string; keys: IdentityKeyPair },
   apiUrl: string,
   v: RemoteVault,
   options: RekeyOptions,
@@ -238,12 +385,22 @@ async function rekeyOne(
       myWrappedDek: wrappedDek,
       identity: identity.keys,
       secrets: secrets.map((s) => ({ name: s.name, nonce: s.nonce, ciphertext: s.ciphertext, fingerprint: s.fingerprint })),
-      members: grants.map((g) => ({ email: g.email, publicKey: g.publicKey, status: g.status, hasAccess: g.hasAccess })),
+      // Our own post-quantum key comes from this machine, never from the server:
+      // a grant sealed to a key we do not hold would lock us out of the vault.
+      members: grants.map((g) => ({
+        email: g.email,
+        publicKey: g.publicKey,
+        pqPublicKey: g.email.toLowerCase() === identity.email.toLowerCase() ? (identity.keys.pqSecretKey ? identity.keys.pqPublicKey : null) : g.pqPublicKey,
+        status: g.status,
+        hasAccess: g.hasAccess
+      })),
       scope: "all",
-      machineKeys: keyGrants.map((k) => ({ keyId: k.keyId, name: k.name, owner: k.owner, publicKey: k.publicKey }))
+      machineKeys: keyGrants.map((k) => ({ keyId: k.keyId, name: k.name, owner: k.owner, publicKey: k.publicKey, pqPublicKey: k.pqPublicKey }))
     });
+    const pq = plan.grants.filter((g) => isPqWrapped(g.wrappedDek)).length + plan.keyGrants.filter((g) => isPqWrapped(g.wrappedDek)).length;
+    const classical = plan.grants.length + plan.keyGrants.length - pq;
     if (options.dryRun) {
-      return { vault: v.name, status: "planned", secrets: plan.secrets.length, members: plan.grants.length, machineKeys: plan.keyGrants.length, keysDropped: plan.keysDropped };
+      return { vault: v.name, status: "planned", secrets: plan.secrets.length, members: plan.grants.length, machineKeys: plan.keyGrants.length, keysDropped: plan.keysDropped, pq, classical };
     }
     try {
       const result = await client.rekeyVault(v.id, { grants: plan.grants, secrets: plan.secrets, revoke: plan.revoked, keyGrants: plan.keyGrants });
@@ -259,7 +416,9 @@ async function rekeyOne(
         keysDropped: result.keysDropped ?? [],
         repaired: check.repaired,
         unreadable: check.unreadable,
-        keyVersion: result.keyVersion
+        keyVersion: result.keyVersion,
+        pq,
+        classical
       };
     } catch (error) {
       // 409: a push changed the vault between our read and the re-key. Read again.
@@ -285,7 +444,7 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
 
 export async function teamsRekeyAction(slug: string, project: string | undefined, env: string | undefined, options: RekeyOptions): Promise<void> {
   const { client, identity, apiUrl } = personClient();
-  await assertLocalKeyIsRegistered(client, identity.keys.publicKey);
+  await assertLocalKeyIsRegistered(client, identity.keys);
   const { vaults } = await client.listVaults(slug);
   let selected: RemoteVault[];
   if (options.all) {
@@ -348,6 +507,7 @@ export async function teamsRekeyAction(slug: string, project: string | undefined
       secrets: o.secrets ?? "",
       members: o.members ?? "",
       machineKeys: o.machineKeys ?? "",
+      postQuantum: o.pq === undefined ? "" : o.classical ? `${o.pq}/${o.pq + o.classical} grants` : "yes",
       ...(o.keysDropped?.length ? { keysDropped: o.keysDropped.join(",") } : {}),
       ...(o.repaired ? { repaired: o.repaired } : {}),
       ...(o.unreadable?.length ? { unreadable: o.unreadable.join(",") } : {}),

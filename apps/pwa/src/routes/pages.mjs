@@ -129,7 +129,7 @@ export async function dashboardHandler(req, res) {
   res.set("Cache-Control", "no-store");
   res.type("html").send(page({
     title: "LogicSRC ▸ teams",
-    body: `${body}<script src="/vendor/libsodium.js" defer></script><script src="/vendor/libsodium-wrappers.js" defer></script><script src="/vault-bulk.js" defer></script>`,
+    body: `${body}<script src="/vendor/libsodium.js" defer></script><script src="/vendor/libsodium-wrappers.js" defer></script><script src="/identity-key.js" defer></script><script src="/vault-bulk.js" defer></script>`,
     head: `<script src="/pins.js" defer></script>`
   }));
 }
@@ -149,7 +149,7 @@ pagesRouter.get("/teams/:slug/vaults/:vaultId", requireAuth, async (req, res, ne
   const machineKeys = (await listApiKeys(req.user.id))
     .filter((k) => k.kind === "machine" && k.team_id === vault.team_id && keyCoversVault(k, vault.name))
     .filter((k) => k.expiresAt === null || k.expiresAt > Date.now())
-    .map((k) => ({ id: k.id, name: k.name, prefix: k.prefix, publicKey: k.public_key || "", readOnly: k.readOnly, granted: granted.has(k.id) }));
+    .map((k) => ({ id: k.id, name: k.name, prefix: k.prefix, publicKey: k.public_key || "", pqPublicKey: k.pq_public_key || "", readOnly: k.readOnly, granted: granted.has(k.id) }));
   const body = `${appBar(req)}${vaultPageBody({
     machineKeys,
     team: ctx.team,

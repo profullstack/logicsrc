@@ -16,6 +16,8 @@ export interface RemoteUser {
   id: string;
   email: string;
   publicKey: string | null;
+  /** Post-quantum (X-Wing) public key; absent on servers before 2026-12, null until registered. */
+  pqPublicKey?: string | null;
 }
 
 export interface RemoteTeam {
@@ -32,6 +34,7 @@ export interface RemoteMember {
   hasPublicKey: boolean;
   /** The member's identity public key and its fingerprint (servers before 2026-10-28 omit these). */
   publicKey?: string | null;
+  pqPublicKey?: string | null;
   fingerprint?: string | null;
   joinedAt: string | null;
 }
@@ -70,9 +73,12 @@ export interface RemoteGrantRow {
   email: string;
   /** X25519 public key, so a client can re-seal to every member in one pass. */
   publicKey: string | null;
+  pqPublicKey?: string | null;
   status: "active" | "invited";
   hasPublicKey: boolean;
   hasAccess: boolean;
+  /** Whether their current grant is the post-quantum wrap (servers before 2026-12 omit it). */
+  pqWrapped?: boolean;
 }
 
 export interface RekeyResult {
@@ -114,6 +120,7 @@ export interface RemoteApiKey {
   expired: boolean;
   /** The machine's own identity public key, once it has run one command. */
   publicKey: string | null;
+  pqPublicKey?: string | null;
   createdAt: number;
   lastUsedAt: number | null;
 }
@@ -135,6 +142,8 @@ export interface RemoteKeyGrant {
   prefix: string;
   owner: string | null;
   publicKey: string | null;
+  pqPublicKey?: string | null;
+  pqWrapped?: boolean;
   readOnly: boolean;
   expiresAt: number | null;
   grantedAt: number;
@@ -245,8 +254,21 @@ export class TeamClient {
   verifyLoginCode(email: string, code: string) {
     return this.request<{ token: string; user: RemoteUser }>("POST", "/auth/verify", { email, code });
   }
-  uploadPublicKey(publicKey: string) {
-    return this.request<{ email: string; publicKey: string }>("POST", "/keys", { publicKey });
+  /**
+   * Register this identity's public key. `pqPublicKey` rides along on a first
+   * registration and for a machine key; a person who already has an identity
+   * adds one with registerPqKey, which needs proof of the current key.
+   */
+  uploadPublicKey(publicKey: string, pqPublicKey?: string) {
+    return this.request<{ email: string; publicKey: string; pqPublicKey?: string | null }>("POST", "/keys", { publicKey, ...(pqPublicKey ? { pqPublicKey } : {}) });
+  }
+  /**
+   * Add a post-quantum public key to an existing identity and, in the same
+   * transaction, swap in the caller's vault grants re-sealed to it. Behind the
+   * identity challenge: a stolen token alone cannot attach a key.
+   */
+  registerPqKey(body: { pqPublicKey: string; challengeId: string; answer: string; grants: Array<{ vaultId: string; wrappedDek: string }> }) {
+    return this.request<{ ok: boolean; pqPublicKey: string; regranted: number }>("POST", "/keys/pq", body);
   }
   me() {
     return this.request<{ user: RemoteUser; teams: RemoteTeam[]; key?: RemoteKeyInfo | null }>("GET", "/me");
@@ -255,7 +277,7 @@ export class TeamClient {
     return this.request<{ ok: boolean }>("POST", "/logout");
   }
   lookupUser(email: string) {
-    return this.request<{ email: string; userId: string | null; publicKey: string | null }>("GET", `/users?email=${encodeURIComponent(email)}`);
+    return this.request<{ email: string; userId: string | null; publicKey: string | null; pqPublicKey?: string | null }>("GET", `/users?email=${encodeURIComponent(email)}`);
   }
 
   // ---- teams / members / invites ----
@@ -310,7 +332,7 @@ export class TeamClient {
   identityChallenge() {
     return this.request<{ challengeId: string; sealed: string; publicKey: string; fingerprint: string; expiresAt: number }>("POST", "/keys/challenge", {});
   }
-  rotateIdentity(body: { publicKey: string; challengeId: string; answer: string; grants: Array<{ vaultId: string; wrappedDek: string }> }) {
+  rotateIdentity(body: { publicKey: string; pqPublicKey?: string; challengeId: string; answer: string; grants: Array<{ vaultId: string; wrappedDek: string }> }) {
     return this.request<{ ok: boolean; publicKey: string; fingerprint: string; previousFingerprint: string; regranted: number }>("POST", "/keys/rotate", body);
   }
   teamAudit(slug: string, query: { vault?: string; actor?: string; action?: string; since?: number; limit?: number } = {}) {

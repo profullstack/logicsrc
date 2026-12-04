@@ -36,6 +36,8 @@ export interface RekeyMember {
   email: string;
   /** X25519 public key, or null if they have never uploaded one. */
   publicKey: string | null;
+  /** Post-quantum public key, when they have one: their new grant is then the hybrid wrap. */
+  pqPublicKey?: string | null;
   /** Team membership status. Only "active" members are kept by default. */
   status: "active" | "invited";
   /** Whether they hold a grant on this vault today. */
@@ -64,7 +66,7 @@ export interface RekeyPlanInput {
    * unless its owner loses access in this same rotation; the server drops any
    * key grant a re-key does not re-seal, so leaving one out revokes it.
    */
-  machineKeys?: Array<{ keyId: string; name: string; owner: string | null; publicKey: string | null }>;
+  machineKeys?: Array<{ keyId: string; name: string; owner: string | null; publicKey: string | null; pqPublicKey?: string | null }>;
 }
 
 export interface RekeyPlan {
@@ -152,7 +154,7 @@ export async function planVaultRekey(input: RekeyPlanInput): Promise<RekeyPlan> 
       revoked.push(member.email);
       continue;
     }
-    grants.push({ email: member.email, wrappedDek: await wrapVaultKey(newDek, member.publicKey as string) });
+    grants.push({ email: member.email, wrappedDek: await wrapVaultKey(newDek, { publicKey: member.publicKey as string, pqPublicKey: member.pqPublicKey }) });
   }
 
   if (grants.length === 0) {
@@ -169,7 +171,7 @@ export async function planVaultRekey(input: RekeyPlanInput): Promise<RekeyPlan> 
       keysDropped.push(key.name);
       continue;
     }
-    keyGrants.push({ keyId: key.keyId, wrappedDek: await wrapVaultKey(newDek, key.publicKey) });
+    keyGrants.push({ keyId: key.keyId, wrappedDek: await wrapVaultKey(newDek, { publicKey: key.publicKey, pqPublicKey: key.pqPublicKey }) });
   }
 
   return { secrets, grants, revoked, skipped, keyGrants, keysDropped };

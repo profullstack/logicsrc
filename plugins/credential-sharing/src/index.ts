@@ -102,7 +102,13 @@ export {
   encryptValue,
   decryptValue,
   publicKeyForSecret,
+  generatePqKeyPair,
+  pqPublicKeyForSecret,
+  isPqWrapped,
+  PqKeyMissingError,
+  PQ_WRAP_PREFIX,
   type IdentityKeyPair,
+  type WrapRecipient,
   type SealedValue
 } from "./crypto.js";
 export {

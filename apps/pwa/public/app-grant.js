@@ -33,13 +33,12 @@ if (main) {
       return "";
     }
   };
+  // Parsing and the grant crypto (both wrap formats) live in identity-key.js.
+  const ID = window.logicsrcIdentity;
   const parseKey = (raw) => {
-    let t = String(raw || "").trim();
-    if (t.startsWith("{")) {
-      const j = JSON.parse(t);
-      t = (j.keys && j.keys.secretKey) || j.secretKey || "";
-    }
-    return t.replace(/^["']|["']$/g, "").replace(/\s+/g, "");
+    if (!String(raw || "").trim()) return "";
+    if (!ID) throw new Error("The crypto library did not load. Reload the page.");
+    return ID.parse(raw);
   };
   const getJSON = async (url) => {
     const res = await fetch(url, { credentials: "same-origin", headers: { accept: "application/json" } });
@@ -58,11 +57,10 @@ if (main) {
     if (!window.sodium) throw new Error("The crypto library did not load. Reload the page.");
     const na = await window.sodium.ready.then(() => window.sodium);
     const V = na.base64_variants.ORIGINAL;
-    const sk = na.from_base64(secretKeyB64, V);
-    const pk = na.crypto_scalarmult_base(sk);
-    if (na.to_base64(pk, V) !== registered) throw new Error("That key does not match the identity registered for your account.");
+    const id = ID.split(na, secretKeyB64);
+    if (na.to_base64(id.pk, V) !== registered) throw new Error("That key does not match the identity registered for your account.");
     const g = await getJSON(`/api/credshare/vaults/${encodeURIComponent(vaultId)}/grant`);
-    const dek = na.crypto_box_seal_open(na.from_base64(g.wrappedDek, V), pk, sk);
+    const dek = ID.openGrant(na, g.wrappedDek, id);
     const body = await getJSON(`/api/credshare/vaults/${encodeURIComponent(vaultId)}/secrets`);
     const out = {};
     for (const s of body.secrets || []) {

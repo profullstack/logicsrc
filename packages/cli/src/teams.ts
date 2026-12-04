@@ -336,7 +336,9 @@ export async function loginAction(options: { apiUrl?: string; token?: string; ap
   const client = new TeamClient({ apiUrl, token: token! });
   let keyMismatch: string | null = null;
   try {
-    await client.uploadPublicKey(identity.keys.publicKey);
+    // A first registration carries the post-quantum key too. An identity that is
+    // already registered gains one only through `teams pq-upgrade` (proof needed).
+    await client.uploadPublicKey(identity.keys.publicKey, identity.keys.pqPublicKey);
   } catch (error) {
     // Since 2026-10-28 a registered identity key is never silently replaced by a
     // login: that was how a stolen token could swap in an attacker's key.
@@ -403,6 +405,31 @@ export async function whoamiAction(format: OutputFormat): Promise<void> {
  * key, because the web app refuses any other key and the reason is otherwise
  * invisible from the browser.
  */
+/** The portable form of an identity's secrets: `<x25519>` or `<x25519>.<post-quantum>`. */
+export function exportIdentitySecret(keys: { secretKey: string; pqSecretKey?: string }): string {
+  return keys.pqSecretKey ? `${keys.secretKey}.${keys.pqSecretKey}` : keys.secretKey;
+}
+
+/** Read that form back (also accepts a whole identity.json). Shape-checked, not verified. */
+export function parseIdentitySecret(raw: string): { secretKey: string; pqSecretKey?: string } {
+  let text = raw.trim();
+  let pq: string | undefined;
+  if (text.startsWith("{")) {
+    const parsed = JSON.parse(text) as { keys?: { secretKey?: string; pqSecretKey?: string }; secretKey?: string; pqSecretKey?: string };
+    text = parsed.keys?.secretKey ?? parsed.secretKey ?? "";
+    pq = parsed.keys?.pqSecretKey ?? parsed.pqSecretKey ?? undefined;
+  } else if (text.includes(".")) {
+    const [a, b, ...rest] = text.split(".");
+    if (rest.length) throw new Error("That is not an identity key (too many parts).");
+    text = a ?? "";
+    pq = b;
+  }
+  const key = /^[A-Za-z0-9+/]{43}=$/;
+  if (!key.test(text)) throw new Error("That is not a base64 X25519 secret key.");
+  if (pq !== undefined && !key.test(pq)) throw new Error("The post-quantum half of that identity key is malformed.");
+  return { secretKey: text, ...(pq ? { pqSecretKey: pq } : {}) };
+}
+
 export async function teamsKeyAction(): Promise<void> {
   const identity = readIdentity();
   if (!identity?.keys?.secretKey) {
@@ -424,7 +451,12 @@ export async function teamsKeyAction(): Promise<void> {
   } else {
     origin = defaultApiUrl();
   }
-  process.stdout.write(`${identity.keys.secretKey}\n`);
+  // With a post-quantum key the identity is both secrets, joined by a dot (base64
+  // has none): `teams key --import` and the web app's vault page take either form.
+  process.stdout.write(`${exportIdentitySecret(identity.keys)}\n`);
+  if (!identity.keys.pqSecretKey) {
+    console.error("This identity has no post-quantum key yet. Add one: logicsrc teams pq-upgrade");
+  }
   console.error(
     `Your identity secret key. Paste it on a vault page at ${origin}/dashboard to read values in the browser. ` +
       "Anyone holding it can read every vault you can: keep it in a password manager, never in chat or a ticket."
@@ -560,7 +592,7 @@ export async function teamsGrantAction(
   if (machineKey) {
     const pinned = checkAndPinKey(apiUrl, `key:${machineKey.id}`, machineKey.publicKey!, accept.includes(machineKey.name) || accept.includes(machineKey.id));
     if (pinned === "new") console.error(`Pinned machine key "${machineKey.name}" at ${keyFingerprint(machineKey.publicKey)}.`);
-    await client.putKeyGrant(vaultId, machineKey.id, await wrapVaultKey(dek, machineKey.publicKey!));
+    await client.putKeyGrant(vaultId, machineKey.id, await wrapVaultKey(dek, { publicKey: machineKey.publicKey!, pqPublicKey: machineKey.pqPublicKey }));
     console.error(
       `Granted machine key "${machineKey.name}" ${machineKey.readOnly ? "read-only " : ""}access to ${slug}/${vault}. ` +
         `On the box: LOGICSRC_API_KEY=<key> logicsrc teams pull ${slug} ${project} ${env} --env .env`
@@ -578,7 +610,7 @@ export async function teamsGrantAction(
   if (pin === "new") console.error(`Pinned ${email}'s identity key at ${keyFingerprint(target.publicKey)}. Compare it with them (logicsrc teams members ${slug}).`);
   if (pin === "changed") console.error(`Accepted a CHANGED key for ${email}: now ${keyFingerprint(target.publicKey)}.`);
 
-  await client.putGrant(vaultId, email, await wrapVaultKey(dek, target.publicKey));
+  await client.putGrant(vaultId, email, await wrapVaultKey(dek, { publicKey: target.publicKey, pqPublicKey: target.pqPublicKey }));
   console.error(`Granted ${email} access to ${slug}/${vault}. They can now: logicsrc teams pull ${slug} ${project} ${env}`);
   print({ granted: email, team: slug, project, env, vault }, format);
 }

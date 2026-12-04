@@ -83,7 +83,7 @@ async function acquireDekVersioned(ctx: TeamContext, slug: string, vault: string
       );
     }
     const dek = await generateVaultKey();
-    const wrapped = await wrapVaultKey(dek, ctx.identity.keys.publicKey);
+    const wrapped = await wrapVaultKey(dek, ctx.identity.keys);
     await ctx.client.putGrant(vaultId, ctx.identity.email, wrapped);
     return { dek };
   }

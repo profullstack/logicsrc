@@ -1,5 +1,5 @@
 import { TeamClient, TeamApiError } from "./client.js";
-import { generateIdentityKeyPair, publicKeyForSecret } from "./crypto.js";
+import { generateIdentityKeyPair, generatePqKeyPair, publicKeyForSecret } from "./crypto.js";
 import { keyIdentityPath, readIdentity, writeKeyIdentity, type LocalIdentity } from "./identity.js";
 
 /**
@@ -56,7 +56,11 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
     existing?.registered &&
     existing.apiUrl === apiUrl &&
     !options.reregister &&
-    (existing.keyKind === "user" || (existing.keys?.secretKey && (await publicKeyForSecret(existing.keys.secretKey)) === existing.keys.publicKey))
+    (existing.keyKind === "user" ||
+      // A machine identity from before post-quantum keys falls through once, to
+      // gain one and register it. A machine key lives on one machine, so adding
+      // the key here cannot strand a copy of the identity somewhere else.
+      (existing.keys?.secretKey && existing.pqRegistered && (await publicKeyForSecret(existing.keys.secretKey)) === existing.keys.publicKey))
   ) {
     if (options.persistToken && existing.apiToken !== token) {
       const next = { ...existing, apiToken: token };
@@ -102,19 +106,29 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
     return { identity, file, registeredNow: false };
   }
 
-  const keys = existing?.keys?.secretKey ? existing.keys : await generateIdentityKeyPair();
+  let keys = existing?.keys?.secretKey ? existing.keys : await generateIdentityKeyPair();
   const serverKey = me.user.publicKey;
   let registeredNow = false;
-  if (serverKey !== keys.publicKey) {
-    if (serverKey && !options.reregister) {
-      throw new ApiKeyAuthError(
-        `The machine key "${me.key.name}" already registered an identity from another machine (or a lost ${file}). ` +
-          "Its vault grants are sealed to that identity. To move the key here, run: " +
-          "logicsrc login --api-key <key> --reregister   (this drops its grants; grant it again afterwards)."
-      );
-    }
-    await client.uploadPublicKey(keys.publicKey);
-    registeredNow = true;
+  if (serverKey && serverKey !== keys.publicKey && !options.reregister) {
+    throw new ApiKeyAuthError(
+      `The machine key "${me.key.name}" already registered an identity from another machine (or a lost ${file}). ` +
+        "Its vault grants are sealed to that identity. To move the key here, run: " +
+        "logicsrc login --api-key <key> --reregister   (this drops its grants; grant it again afterwards)."
+    );
+  }
+  // An identity from before post-quantum keys gains one here. It is written to
+  // disk BEFORE the server learns the public half: a grant sealed to a key whose
+  // secret was lost in a crash could never be opened.
+  if (!keys.pqSecretKey) {
+    keys = { ...keys, ...(await generatePqKeyPair()) };
+    writeKeyIdentity({ ...base, keyKind: "machine", team: me.key.team ?? undefined, keys, registered: Boolean(existing?.registered) }, file);
+  }
+  let pqRegistered = Boolean(keys.pqPublicKey && me.user.pqPublicKey === keys.pqPublicKey);
+  if (serverKey !== keys.publicKey || !pqRegistered) {
+    const reply = await client.uploadPublicKey(keys.publicKey, keys.pqPublicKey);
+    registeredNow = serverKey !== keys.publicKey;
+    // A server from before post-quantum keys ignores the field and echoes nothing.
+    pqRegistered = Boolean(keys.pqPublicKey && reply.pqPublicKey === keys.pqPublicKey);
   }
 
   const identity: LocalIdentity = {
@@ -122,7 +136,8 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
     keyKind: "machine",
     team: me.key.team ?? undefined,
     keys,
-    registered: true
+    registered: true,
+    pqRegistered
   };
   writeKeyIdentity(identity, file);
   return { identity, file, registeredNow };
