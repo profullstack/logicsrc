@@ -98,7 +98,10 @@ export function backupIdentityFile(file = identityPath()): string | null {
  * wraps the same vault key under X25519 alone, so finish with a re-key
  * (`logicsrc teams rekey <team> --all`), which makes the recorded copy useless.
  */
-export async function teamsPqUpgradeAction(options: { status?: boolean; format: OutputFormat }): Promise<void> {
+/** Grants re-sealed per request: ~70 KB of hybrid grants, under any server or proxy body limit. */
+const PQ_RESEAL_BATCH = 40;
+
+export async function teamsPqUpgradeAction(options: { status?: boolean; batchSize?: number; format: OutputFormat }): Promise<void> {
   const { client, identity } = personClient();
   if (!identity.keys?.secretKey || (await publicKeyForSecret(identity.keys.secretKey)) !== identity.keys.publicKey) {
     throw new Error(`${identityPath()} is missing or damaged; cannot prove the current key.`);
@@ -143,11 +146,20 @@ export async function teamsPqUpgradeAction(options: { status?: boolean; format: 
     throw new Error(`${identityPath()} is damaged: its post-quantum public key does not match its secret key.`);
   }
 
+  // In batches. A hybrid grant is ~1.7 KB, so a person holding hundreds of them
+  // does not fit one request; and unlike a rotation nothing here needs to be
+  // atomic across vaults: the X25519 key is unchanged, so a grant opens whether
+  // or not its turn has come. The first batch registers the key; the server
+  // accepts the same key again, so a run that stops partway is simply re-run.
+  const batchSize = Math.max(1, options.batchSize ?? PQ_RESEAL_BATCH);
   let regranted = 0;
+  let registered = Boolean(me.user.pqPublicKey);
   let after: Array<{ wrappedDek: string }> = [];
-  for (let attempt = 1; ; attempt++) {
+  for (let round = 1, conflicts = 0; ; round++) {
     const { grants } = await client.myGrants();
-    const todo = grants.filter((g) => !isPqWrapped(g.wrappedDek));
+    const todo = grants.filter((g) => !isPqWrapped(g.wrappedDek)).slice(0, batchSize);
+    if (!todo.length && registered) break;
+    if (round > grants.length + 5) throw new Error("Vault grants kept changing while re-sealing them. Run this again.");
     const resealed: Array<{ vaultId: string; wrappedDek: string }> = [];
     for (const g of todo) {
       const dek = await unwrapVaultKey(g.wrappedDek, keys);
@@ -160,14 +172,17 @@ export async function teamsPqUpgradeAction(options: { status?: boolean; format: 
     const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, keys));
     try {
       const result = await client.registerPqKey({ pqPublicKey: keys.pqPublicKey!, challengeId: challenge.challengeId, answer, grants: resealed });
-      regranted = result.regranted;
-      break;
+      regranted += result.regranted;
+      registered = true;
+      conflicts = 0;
+      if (process.stderr.isTTY && grants.length > batchSize) process.stderr.write(`\r  re-sealed ${regranted} grant(s)`);
     } catch (error) {
       // A grant removed while we were re-sealing: read them again.
-      if (error instanceof TeamApiError && error.status === 409 && attempt < 3) { await sleep(500); continue; }
+      if (error instanceof TeamApiError && error.status === 409 && (error as TeamApiError).message.includes("Re-read") && ++conflicts < 3) { await sleep(500); continue; }
       throw error;
     }
   }
+  if (process.stderr.isTTY && regranted > batchSize) process.stderr.write("\n");
   after = (await client.myGrants()).grants;
   const stored = readIdentity();
   if (stored?.keys?.publicKey === keys.publicKey) saveIdentity({ ...stored, keys, pqRegistered: true });

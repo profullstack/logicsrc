@@ -139,7 +139,9 @@ describe("upgrading an existing team to post-quantum grants", () => {
     const { isPqWrapped, pqPublicKeyForSecret } = await import("@logicsrc/plugin-credential-sharing");
     as(annHome);
     const before = identityOf(annHome);
-    await teamsPqUpgradeAction({ format: "json" });
+    // One grant per request: ann holds two, so this is the batched path a
+    // person with hundreds of grants takes (they do not fit one request body).
+    await teamsPqUpgradeAction({ format: "json", batchSize: 1 });
     const after = identityOf(annHome);
     // Same X25519 identity (so teammates' pins still hold), plus the new half.
     expect(after.keys.publicKey).toBe(before.keys.publicKey);
