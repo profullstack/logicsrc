@@ -239,7 +239,15 @@ export class TeamClient {
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     const text = await response.text();
-    const parsed = text ? (JSON.parse(text) as unknown) : undefined;
+    let parsed: unknown;
+    try {
+      parsed = text ? (JSON.parse(text) as unknown) : undefined;
+    } catch {
+      // A proxy or body-size limit answers in HTML. Name the status instead of
+      // failing on the markup ("Unexpected token '<'"), which says nothing.
+      const why = response.status === 413 ? " (the request was too large for the server)" : "";
+      throw new TeamApiError(response.status, `${response.status} ${response.statusText || "error"}${why}: the server did not answer in JSON.`);
+    }
     if (!response.ok) {
       const message = isRecord(parsed) && typeof parsed.error === "string" ? parsed.error : `${response.status} ${response.statusText}`;
       throw new TeamApiError(response.status, message);
