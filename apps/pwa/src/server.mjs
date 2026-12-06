@@ -40,7 +40,7 @@ app.use(securityHeaders);
 // A vault push carries hundreds of encrypted items; parse it under a larger cap
 // first. The global parser below skips a body that is already parsed.
 app.use("/api/opencreds", express.json({ limit: "10mb" }));
-// A post-quantum vault grant is ~1.7 KB of base64 (an X-Wing ciphertext rides in
+// A post-quantum vault grant is ~2.2 KB of base64 (an ML-KEM-1024 ciphertext rides in
 // it), and an identity rotation re-seals every grant a person holds in ONE
 // transaction: a few hundred of them is past the 100 KB default.
 app.use("/api/credshare", express.json({ limit: "8mb" }));

@@ -1,4 +1,4 @@
-// The post-quantum vault-key wrap ("pq1").
+// The post-quantum vault-key wrap: "pq2" (ML-KEM-1024), and the legacy "pq1" (X-Wing / ML-KEM-768) it replaced.
 //
 // What these pin down: a hybrid grant needs BOTH of the member's secret keys;
 // every grant written before it still opens; and the browser's copy of the
@@ -12,7 +12,13 @@ import vm from "node:vm";
 
 import {
   PQ_WRAP_PREFIX,
+  PQ_WRAP_PREFIX_LEGACY,
   PqKeyMissingError,
+  decryptValue,
+  isCurrentPqWrap,
+  needsPqUpgrade,
+  pqWrapVersion,
+  upgradePqKeys,
   generateIdentityKeyPair,
   generatePqKeyPair,
   generateVaultKey,
@@ -31,8 +37,10 @@ const classicalOnly = (id: IdentityKeyPair): IdentityKeyPair => ({ publicKey: id
 describe("post-quantum vault key wrap", () => {
   it("a new identity carries a post-quantum keypair that derives from its own secret", async () => {
     const id = await generateIdentityKeyPair();
-    expect(Buffer.from(id.pqPublicKey!, "base64")).toHaveLength(1216);
-    expect(Buffer.from(id.pqSecretKey!, "base64")).toHaveLength(32);
+    // ML-KEM-1024 (FIPS 203): 1568-byte public key, stored as its 64-byte seed.
+    expect(Buffer.from(id.pqPublicKey!, "base64")).toHaveLength(1568);
+    expect(Buffer.from(id.pqSecretKey!, "base64")).toHaveLength(64);
+    expect(needsPqUpgrade(id)).toBe(false);
     expect(await pqPublicKeyForSecret(id.pqSecretKey!)).toBe(id.pqPublicKey);
     // Independent randomness: never a function of the X25519 secret.
     expect(id.pqSecretKey).not.toBe(id.secretKey);
@@ -44,8 +52,10 @@ describe("post-quantum vault key wrap", () => {
     const wrapped = await wrapVaultKey(dek, id);
     expect(isPqWrapped(wrapped)).toBe(true);
     expect(wrapped.startsWith(PQ_WRAP_PREFIX)).toBe(true);
-    // X-Wing ciphertext (1120) + nonce (24) + MAC (16) + sealed box (32 + 48).
-    expect(Buffer.from(wrapped.slice(PQ_WRAP_PREFIX.length), "base64")).toHaveLength(1120 + 24 + 16 + 80);
+    expect(PQ_WRAP_PREFIX).toBe("pq2.");
+    expect(pqWrapVersion(wrapped)).toBe(2);
+    // ML-KEM-1024 ciphertext (1568) + nonce (24) + MAC (16) + sealed box (32 + 48).
+    expect(Buffer.from(wrapped.slice(PQ_WRAP_PREFIX.length), "base64")).toHaveLength(1568 + 24 + 16 + 80);
     expect(await unwrapVaultKey(wrapped, id)).toBe(dek);
   });
 
@@ -104,7 +114,7 @@ describe("post-quantum vault key wrap", () => {
     const id = await generateIdentityKeyPair();
     const wrapped = await wrapVaultKey(await generateVaultKey(), id);
     const raw = Buffer.from(wrapped.slice(PQ_WRAP_PREFIX.length), "base64");
-    for (const at of [3, 1120 + 2, raw.length - 1]) {
+    for (const at of [3, 1568 + 2, raw.length - 1]) {
       const bent = Buffer.from(raw);
       bent[at] ^= 1;
       await expect(unwrapVaultKey(PQ_WRAP_PREFIX + bent.toString("base64"), id)).rejects.toThrow();
@@ -141,6 +151,79 @@ describe("post-quantum vault key wrap", () => {
   });
 });
 
+
+/** An identity as CLI 0.19 (2026-12-04) made it: X25519 plus an X-Wing (ML-KEM-768) key. */
+async function xwingIdentity(): Promise<IdentityKeyPair> {
+  const require = createRequire(import.meta.url);
+  const loaded = require("libsodium-wrappers") as { default?: unknown };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const na: any = (loaded as any).default ?? loaded;
+  await na.ready;
+  const base = await generateIdentityKeyPair();
+  const xw = na.crypto_kem_xwing_keypair();
+  return { publicKey: base.publicKey, secretKey: base.secretKey, pqPublicKey: Buffer.from(xw.publicKey).toString("base64"), pqSecretKey: Buffer.from(xw.privateKey).toString("base64") };
+}
+
+describe("legacy X-Wing (ML-KEM-768) grants and the move to ML-KEM-1024", () => {
+  const fixture = JSON.parse(readFileSync(fileURLToPath(new URL("./fixtures/pq1-legacy-grant.json", import.meta.url)), "utf8"));
+
+  it("opens a pq1 grant written by the CLI 0.19.1 code, byte for byte", async () => {
+    expect(fixture.pq1Grant.startsWith(PQ_WRAP_PREFIX_LEGACY)).toBe(true);
+    expect(pqWrapVersion(fixture.pq1Grant)).toBe(1);
+    expect(isPqWrapped(fixture.pq1Grant)).toBe(true);
+    expect(isCurrentPqWrap(fixture.pq1Grant)).toBe(false);
+    expect(await unwrapVaultKey(fixture.pq1Grant, fixture.identity)).toBe(fixture.dek);
+    expect(await unwrapVaultKey(fixture.classicalGrant, fixture.identity)).toBe(fixture.dek);
+    expect(await decryptValue(fixture.value, fixture.dek)).toBe(fixture.value.plaintext);
+  });
+
+  it("round trip: 768 legacy grant -> upgraded identity -> re-sealed as 1024 -> same vault key and value", async () => {
+    const before: IdentityKeyPair = fixture.identity;
+    expect(needsPqUpgrade(before)).toBe(true);
+    const after = await upgradePqKeys(before);
+    expect(after.publicKey).toBe(before.publicKey);
+    expect(after.secretKey).toBe(before.secretKey);
+    expect(after.legacyPqSecretKey).toBe(before.pqSecretKey);
+    expect(Buffer.from(after.pqPublicKey!, "base64")).toHaveLength(1568);
+    expect(needsPqUpgrade(after)).toBe(false);
+    expect(await upgradePqKeys(after)).toBe(after);
+
+    // The upgraded identity still opens the old grant (it kept the X-Wing seed) ...
+    const dek = await unwrapVaultKey(fixture.pq1Grant, after);
+    expect(dek).toBe(fixture.dek);
+    // ... re-seals it in the ML-KEM-1024 wrap ...
+    const resealed = await wrapVaultKey(dek, after);
+    expect(isCurrentPqWrap(resealed)).toBe(true);
+    expect(await unwrapVaultKey(resealed, after)).toBe(fixture.dek);
+    expect(await decryptValue(fixture.value, await unwrapVaultKey(resealed, after))).toBe("legacy-768-secret");
+    // ... which the pre-upgrade identity cannot open (it has no ML-KEM-1024 key).
+    await expect(unwrapVaultKey(resealed, before)).rejects.toBeInstanceOf(PqKeyMissingError);
+    // And without the kept X-Wing seed, the old grant would be stranded: that is why it is kept.
+    const { legacyPqSecretKey: _gone, ...forgetful } = after;
+    await expect(unwrapVaultKey(fixture.pq1Grant, forgetful)).rejects.toBeInstanceOf(PqKeyMissingError);
+  });
+
+  it("still seals pq1 to a teammate whose registered key is X-Wing, and pq2 once they upgrade", async () => {
+    const mate = await xwingIdentity();
+    const dek = await generateVaultKey();
+    const old = await wrapVaultKey(dek, mate);
+    expect(pqWrapVersion(old)).toBe(1);
+    expect(await unwrapVaultKey(old, mate)).toBe(dek);
+    const upgraded = await upgradePqKeys(mate);
+    const fresh = await wrapVaultKey(dek, upgraded);
+    expect(pqWrapVersion(fresh)).toBe(2);
+    expect(await unwrapVaultKey(fresh, upgraded)).toBe(dek);
+    expect(await unwrapVaultKey(old, upgraded)).toBe(dek);
+  });
+
+  it("an identity with no post-quantum key upgrades straight to ML-KEM-1024 with nothing kept", async () => {
+    const plain = classicalOnly(await generateIdentityKeyPair());
+    const up = await upgradePqKeys(plain);
+    expect(up.legacyPqSecretKey).toBeUndefined();
+    expect(Buffer.from(up.pqSecretKey!, "base64")).toHaveLength(64);
+  });
+});
+
 describe("the browser copy (apps/pwa/public/identity-key.js) is the same scheme", () => {
   const require = createRequire(import.meta.url);
   const loaded = require("libsodium-wrappers") as { default?: unknown };
@@ -149,9 +232,15 @@ describe("the browser copy (apps/pwa/public/identity-key.js) is the same scheme"
   const source = readFileSync(fileURLToPath(new URL("../../../apps/pwa/public/identity-key.js", import.meta.url)), "utf8");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const window: any = {};
-  vm.runInNewContext(source, { window, Uint8Array, JSON, String, Error });
+  // The page loads /mlkem1024.js (the @noble/post-quantum bundle) before identity-key.js.
+  const bundle = readFileSync(fileURLToPath(new URL("../../../apps/pwa/public/mlkem1024.js", import.meta.url)), "utf8");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const ctx: any = vm.createContext({ window, crypto: globalThis.crypto, Uint8Array, JSON, String, Error });
+  vm.runInContext(bundle, ctx);
+  window.logicsrcMlKem1024 = ctx.logicsrcMlKem1024;
+  vm.runInContext(source, ctx);
   const ID = window.logicsrcIdentity;
-  const portable = (id: IdentityKeyPair) => (id.pqSecretKey ? `${id.secretKey}.${id.pqSecretKey}` : id.secretKey);
+  const portable = (id: IdentityKeyPair) => [id.secretKey, id.pqSecretKey, id.pqSecretKey ? id.legacyPqSecretKey : undefined].filter(Boolean).join(".");
   const b64 = (u8: Uint8Array) => Buffer.from(u8).toString("base64");
 
   it("opens what the CLI wraps, in both formats", async () => {
@@ -191,8 +280,41 @@ describe("the browser copy (apps/pwa/public/identity-key.js) is the same scheme"
     const fresh = ID.generate(na);
     const [secretKey, pqSecretKey] = fresh.secret.split(".");
     const id: IdentityKeyPair = { publicKey: fresh.publicKey, secretKey, pqPublicKey: fresh.pqPublicKey, pqSecretKey };
-    expect(await pqPublicKeyForSecret(pqSecretKey)).toBe(fresh.pqPublicKey);
+    expect(Buffer.from(pqSecretKey!, "base64")).toHaveLength(64);
+    expect(await pqPublicKeyForSecret(pqSecretKey!)).toBe(fresh.pqPublicKey);
     const dek = await generateVaultKey();
     expect(await unwrapVaultKey(await wrapVaultKey(dek, id), id)).toBe(dek);
+  });
+
+  it("CLI <-> browser: an upgraded identity's three-part key opens pq2 AND pq1 grants in the browser", async () => {
+    await na.ready;
+    const fixture = JSON.parse(readFileSync(fileURLToPath(new URL("./fixtures/pq1-legacy-grant.json", import.meta.url)), "utf8"));
+    const up = await upgradePqKeys(fixture.identity);
+    const parts = portable(up).split(".");
+    expect(parts).toHaveLength(3);
+    const parsed = ID.split(na, ID.parse(portable(up)));
+    expect(b64(ID.openGrant(na, fixture.pq1Grant, parsed))).toBe(fixture.dek);
+    expect(b64(ID.openGrant(na, await wrapVaultKey(fixture.dek, up), parsed))).toBe(fixture.dek);
+    // identity.json pasted whole carries the legacy seed too.
+    expect(ID.parse(JSON.stringify({ keys: up }))).toBe(portable(up));
+  });
+
+  it("CLI <-> browser: the browser seals pq2 to an ML-KEM-1024 key and pq1 to a legacy X-Wing key, and the CLI opens both", async () => {
+    await na.ready;
+    const id = await generateIdentityKeyPair();
+    const mate = await xwingIdentity();
+    const dek = await generateVaultKey();
+    const bytes = Buffer.from(dek, "base64");
+    const toNew = ID.seal(na, bytes, id.publicKey, id.pqPublicKey);
+    const toOld = ID.seal(na, bytes, mate.publicKey, mate.pqPublicKey);
+    expect(toNew.startsWith("pq2.")).toBe(true);
+    expect(toOld.startsWith("pq1.")).toBe(true);
+    expect(await unwrapVaultKey(toNew, id)).toBe(dek);
+    expect(await unwrapVaultKey(toOld, mate)).toBe(dek);
+    // A key pasted from before the upgrade (X-Wing only) is told what to do on a pq2 grant.
+    const oldPaste = ID.split(na, `${mate.secretKey}.${mate.pqSecretKey}`);
+    let caught: { code?: string } = {};
+    try { ID.openGrant(na, await wrapVaultKey(dek, await upgradePqKeys(mate)), oldPaste); } catch (e) { caught = e as typeof caught; }
+    expect(caught.code).toBe("pq_key_missing");
   });
 });

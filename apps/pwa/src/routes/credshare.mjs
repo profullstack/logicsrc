@@ -87,21 +87,30 @@ async function publicKeyFor(userId) {
   return r?.public_key ?? null;
 }
 
-/** Both halves of a person's identity: the X25519 key and the post-quantum (X-Wing) one, if any. */
+/** Both halves of a person's identity: the X25519 key and the post-quantum one (ML-KEM-1024, or a legacy X-Wing key), if any. */
 async function identityKeysFor(userId) {
   const r = await get(`SELECT public_key, pq_public_key FROM credshare_keys WHERE user_id = ?`, [userId]);
   return { publicKey: r?.public_key ?? null, pqPublicKey: r?.pq_public_key ?? null };
 }
 
-// X-Wing (X25519 + ML-KEM-768) public keys are 1216 bytes. The server never uses
+// Post-quantum public keys: ML-KEM-1024 (1568 bytes, current) or X-Wing
+// (X25519 + ML-KEM-768, 1216 bytes, 2026-12-04..06). The server never uses
 // one; it only refuses to store something no client could seal to.
-const PQ_PUBLIC_KEY_BYTES = 1216;
-function isValidPqPublicKey(b64) {
-  try { return typeof b64 === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(b64) && Buffer.from(b64, "base64").length === PQ_PUBLIC_KEY_BYTES; } catch { return false; }
+const PQ_PUBLIC_KEY_BYTES = { mlkem1024: 1568, xwing: 1216 };
+function pqKeyKind(b64) {
+  try {
+    if (typeof b64 !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null;
+    const n = Buffer.from(b64, "base64").length;
+    return n === PQ_PUBLIC_KEY_BYTES.mlkem1024 ? "mlkem1024" : n === PQ_PUBLIC_KEY_BYTES.xwing ? "xwing" : null;
+  } catch { return null; }
 }
+const isValidPqPublicKey = (b64) => pqKeyKind(b64) !== null;
+const PQ_KEY_ERROR = "pqPublicKey must be a base64 ML-KEM-1024 public key (1568 bytes) or a legacy X-Wing one (1216 bytes).";
 
-/** A grant in the post-quantum wrap (see plugins/credential-sharing/src/crypto.ts). */
-const isPqWrapped = (wrappedDek) => typeof wrappedDek === "string" && wrappedDek.startsWith("pq1.");
+/** A grant in a post-quantum wrap: "pq2." (ML-KEM-1024) or the legacy "pq1." (X-Wing). See plugins/credential-sharing/src/crypto.ts. */
+const isPqWrapped = (wrappedDek) => typeof wrappedDek === "string" && (wrappedDek.startsWith("pq2.") || wrappedDek.startsWith("pq1."));
+/** The wrap a grant sealed to this post-quantum key must use. */
+const wrapPrefixFor = (pqPublicKey) => (pqKeyKind(pqPublicKey) === "mlkem1024" ? "pq2." : "pq1.");
 
 /** The audit row for an event, as a batch statement (so it can ride in a transaction). */
 function auditStatement(ev) {
@@ -144,7 +153,7 @@ credshareRouter.post("/api/credshare/keys", api(async (req, res, user, key) => {
   // Optional: the post-quantum half of the identity (clients before 2026-12 send none).
   const pqIn = req.body?.pqPublicKey;
   if (pqIn !== undefined && pqIn !== null && !isValidPqPublicKey(pqIn)) {
-    return res.status(422).json({ error: "pqPublicKey must be a base64 X-Wing public key (1216 bytes)." });
+    return res.status(422).json({ error: PQ_KEY_ERROR });
   }
   const pqPublicKey = pqIn || null;
   if (isMachine(key)) {
@@ -155,7 +164,10 @@ credshareRouter.post("/api/credshare/keys", api(async (req, res, user, key) => {
     // The same goes for replacing a post-quantum key with a different one;
     // ADDING one to a key that had none drops nothing (its grants still open).
     const keyChanged = Boolean(key.public_key && key.public_key !== publicKey);
-    const pqChanged = Boolean(pqPublicKey && key.pq_public_key && key.pq_public_key !== pqPublicKey);
+    // Moving an X-Wing key to ML-KEM-1024 drops nothing either: the client keeps
+    // the X-Wing seed, so the grants sealed to it still open.
+    const pqUpgrade = Boolean(pqPublicKey && key.pq_public_key && pqKeyKind(key.pq_public_key) === "xwing" && pqKeyKind(pqPublicKey) === "mlkem1024");
+    const pqChanged = Boolean(pqPublicKey && key.pq_public_key && key.pq_public_key !== pqPublicKey && !pqUpgrade);
     let dropped = 0;
     if (keyChanged || pqChanged) {
       dropped = Number((await get(`SELECT COUNT(*) AS n FROM credshare_key_grants WHERE api_key_id = ?`, [key.id]))?.n || 0);
@@ -202,7 +214,7 @@ credshareRouter.post("/api/credshare/keys", api(async (req, res, user, key) => {
   res.json({ email: user.email, publicKey: stored.publicKey ?? publicKey, pqPublicKey: stored.pqPublicKey, fingerprint: keyFingerprint(stored.publicKey ?? publicKey) });
 }, { machine: "register" }));
 
-// Add a post-quantum (X-Wing) public key to an identity that already exists,
+// Add a post-quantum public key (ML-KEM-1024) to an identity that already exists,
 // with the caller's vault grants re-sealed in the hybrid wrap, in ONE
 // transaction. Behind the same challenge as a rotation: the X25519 identity key
 // is unchanged, so teammates' pinned fingerprints stay valid.
@@ -229,7 +241,11 @@ credshareRouter.post("/api/credshare/keys/pq", api(async (req, res, user) => {
     }
     return res.status(403).json({ error: "Proof of the current identity key failed (wrong, expired or reused challenge). Run this from the machine that holds the current key.", code: "bad_challenge" });
   }
-  if (currentPq && currentPq !== pqPublicKey) {
+  // The one change allowed here: an X-Wing (ML-KEM-768) key moving to
+  // ML-KEM-1024. The client keeps the X-Wing seed, so grants not yet re-sealed
+  // still open; any other change (or a step back to X-Wing) is refused.
+  const upgrading = Boolean(currentPq && currentPq !== pqPublicKey && pqKeyKind(currentPq) === "xwing" && pqKeyKind(pqPublicKey) === "mlkem1024");
+  if (currentPq && currentPq !== pqPublicKey && !upgrading) {
     return res.status(409).json({
       error: "This account already has a different post-quantum key, registered from another machine. Import the full identity here (there: logicsrc teams key; here: logicsrc teams key --import), or replace both halves with: logicsrc teams rotate-identity",
       code: "pq_key_mismatch"
@@ -239,8 +255,8 @@ credshareRouter.post("/api/credshare/keys/pq", api(async (req, res, user) => {
   const heldIds = new Set((await all(`SELECT vault_id FROM credshare_vault_grants WHERE user_id = ?`, [user.id])).map((g) => g.vault_id));
   const byVault = new Map();
   for (const g of grantsIn) {
-    if (!g || typeof g.vaultId !== "string" || !isPqWrapped(g.wrappedDek)) {
-      return res.status(422).json({ error: "Each grant needs { vaultId, wrappedDek } in the post-quantum wrap." });
+    if (!g || typeof g.vaultId !== "string" || typeof g.wrappedDek !== "string" || !g.wrappedDek.startsWith(wrapPrefixFor(pqPublicKey))) {
+      return res.status(422).json({ error: `Each grant needs { vaultId, wrappedDek } in the post-quantum wrap for this key (${wrapPrefixFor(pqPublicKey)}).` });
     }
     if (!heldIds.has(g.vaultId)) return res.status(409).json({ error: `You hold no grant on vault ${g.vaultId}. Re-read your grants and retry.`, code: "grants_changed" });
     byVault.set(g.vaultId, g.wrappedDek);
@@ -252,7 +268,7 @@ credshareRouter.post("/api/credshare/keys/pq", api(async (req, res, user) => {
   }
   statements.push({ sql: `UPDATE credshare_keys SET pq_public_key = ?, updated_at = ? WHERE user_id = ? AND public_key = ?`, args: [pqPublicKey, now, user.id, current] });
   for (const teamId of await activeTeamIds(user.id)) {
-    statements.push(auditStatement({ req, teamId, actorUserId: user.id, action: currentPq ? "identity:pq:reseal" : "identity:pq:register", fingerprint: keyFingerprint(current), at: now }));
+    statements.push(auditStatement({ req, teamId, actorUserId: user.id, action: upgrading ? "identity:pq:upgrade" : currentPq ? "identity:pq:reseal" : "identity:pq:register", fingerprint: keyFingerprint(current), at: now }));
   }
   await batch(statements);
   res.json({ ok: true, pqPublicKey, fingerprint: keyFingerprint(current), regranted: byVault.size });
@@ -299,7 +315,7 @@ credshareRouter.post("/api/credshare/keys/rotate", api(async (req, res, user) =>
   // being replaced, and the re-sealed grants do not use it.
   const nextPq = req.body?.pqPublicKey ?? null;
   if (nextPq !== null && !isValidPqPublicKey(nextPq)) {
-    return res.status(422).json({ error: "pqPublicKey must be a base64 X-Wing public key (1216 bytes)." });
+    return res.status(422).json({ error: PQ_KEY_ERROR });
   }
   const current = await publicKeyFor(user.id);
   if (!current) return res.status(409).json({ error: "No identity key is registered yet.", code: "no_identity_key" });

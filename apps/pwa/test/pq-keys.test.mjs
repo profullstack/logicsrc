@@ -26,6 +26,8 @@ await sodium.ready;
 const b64 = (u8) => sodium.to_base64(u8, sodium.base64_variants.ORIGINAL);
 const x25519 = () => b64(sodium.crypto_box_keypair().publicKey);
 const xwing = () => b64(sodium.crypto_kem_xwing_keypair().publicKey);
+const { ml_kem1024 } = await import("@noble/post-quantum/ml-kem.js");
+const mlkem1024 = () => b64(ml_kem1024.keygen().publicKey);
 
 for (const file of ["001_auth.sql", "002_credshare.sql", "005_machine_keys.sql", "007_hardening.sql", "016_pq_identity_keys.sql"]) {
   if (isPostgres && file === "001_auth.sql") { await db.execute("DROP SCHEMA public CASCADE"); await db.execute("CREATE SCHEMA public"); }
@@ -141,4 +143,24 @@ test("an old client re-registering a machine key clears the stale post-quantum k
   const row = await get(`SELECT public_key, pq_public_key FROM api_keys WHERE id = ?`, [box.id]);
   assert.equal(row.public_key, next);
   assert.equal(row.pq_public_key, null);
+});
+
+test("ML-KEM-1024 public keys (1568 bytes) are accepted; other lengths are not", async () => {
+  await run(`INSERT INTO users (id, email, created_at) VALUES (?,?,?)`, ["u_k1024", "k1024@example.com", Date.now()]);
+  const { plaintext } = await createApiKey("u_k1024", "cli");
+  const bad = await call("POST", "/api/credshare/keys", plaintext, { publicKey: x25519(), pqPublicKey: b64(new Uint8Array(1500)) });
+  assert.equal(bad.status, 422);
+  assert.match(bad.body.error, /ML-KEM-1024/);
+  const pqPublicKey = mlkem1024();
+  const r = await call("POST", "/api/credshare/keys", plaintext, { publicKey: x25519(), pqPublicKey });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.pqPublicKey, pqPublicKey);
+});
+
+test("pages that open grants load the ML-KEM-1024 bundle before identity-key.js", async () => {
+  for (const file of ["src/routes/pages.mjs", "src/routes/app-grants.mjs", "src/lib/vault-page.mjs"]) {
+    const src = readFileSync(join(here, "..", file), "utf8");
+    const a = src.indexOf("/mlkem1024.js"), b = src.indexOf("/identity-key.js");
+    assert.ok(a > 0 && a < b, `${file} loads /mlkem1024.js before /identity-key.js`);
+  }
 });

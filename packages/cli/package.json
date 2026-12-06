@@ -1,6 +1,6 @@
 {
   "name": "@logicsrc/cli",
-  "version": "0.19.1",
+  "version": "0.20.0",
   "description": "LogicSRC CLI: every LogicSRC standard and tool as one command.",
   "type": "module",
   "main": "./dist/index.js",

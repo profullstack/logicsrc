@@ -37,6 +37,8 @@ export interface LocalIdentity {
   registered?: boolean;
   /** The post-quantum public key is on the server too. */
   pqRegistered?: boolean;
+  /** An ML-KEM-1024 upgrade registered the new key but has not re-sealed every grant yet. */
+  pqResealPending?: boolean;
 }
 
 /**

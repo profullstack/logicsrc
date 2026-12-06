@@ -153,6 +153,11 @@ test("bulk unlock fetches existing encrypted grants and does not persist the key
   const helper = readFileSync(join(here, "..", "public", "identity-key.js"), "utf8");
   assert.match(helper, /crypto_box_seal_open/);
   assert.match(helper, /crypto_kem_xwing_dec/);
+  // ML-KEM-1024 (pq2) comes from the committed @noble/post-quantum bundle.
+  assert.match(helper, /logicsrcMlKem1024/);
+  assert.match(helper, /"pq2\."/);
+  const bundle = readFileSync(join(here, "..", "public", "mlkem1024.js"), "utf8");
+  assert.match(bundle, /logicsrcMlKem1024/);
   assert.match(script, /crypto_secretbox_open_easy/);
   assert.match(script, /cache: "no-store"/);
   assert.doesNotMatch(script, /localStorage|sessionStorage/);

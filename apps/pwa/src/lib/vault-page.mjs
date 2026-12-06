@@ -152,6 +152,7 @@ export function vaultPageBody({ team, vault, secrets, hasGrant, publicKey, email
   </main>
   <script src="/vendor/libsodium.js" defer></script>
   <script src="/vendor/libsodium-wrappers.js" defer></script>
+  <script src="/mlkem1024.js" defer></script>
   <script src="/identity-key.js" defer></script>
   <script src="/vault.js" defer></script>`;
 }

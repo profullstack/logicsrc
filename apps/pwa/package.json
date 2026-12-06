@@ -8,10 +8,12 @@
     "start": "bun src/server.mjs",
     "dev": "bun --watch src/server.mjs",
     "migrate": "bun src/migrate.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "build:mlkem": "bun build scripts/mlkem1024-entry.js --format=iife --minify --target=browser --outfile public/mlkem1024.js"
   },
   "dependencies": {
     "@logicsrc/cli": "workspace:*",
+    "@noble/post-quantum": "0.7.1",
     "@profullstack/coinpay-onboard": "0.3.1",
     "@profullstack/footer": "latest",
     "@profullstack/key-rotation": "0.1.0",
