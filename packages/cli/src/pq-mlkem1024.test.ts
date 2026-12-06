@@ -285,4 +285,28 @@ describe("X-Wing (ML-KEM-768) team -> ML-KEM-1024", () => {
     const left = await db.execute({ sql: "SELECT COUNT(*) AS n FROM credshare_key_grants WHERE api_key_id = ?", args: [row.id] });
     expect(Number(left.rows[0]!.n)).toBe(1);
   });
+
+  it("a machine key already registered with an X-Wing key moves to ML-KEM-1024 on its next command, keeping its grants", async () => {
+    const { ensureApiKeyIdentity, keyIdentityPath, generateIdentityKeyPair, TeamClient } = await import("@logicsrc/plugin-credential-sharing");
+    const vault = (await db.execute({ sql: "SELECT id, team_id FROM credshare_vaults WHERE name = 'api--prod'", args: [] })).rows[0] as { id: string; team_id: string };
+    const { plaintext, row } = await createApiKey("u_carol", "ci-box", { kind: "machine", teamId: vault.team_id });
+    as(join(scratch, "ci-box"));
+    mkdirSync(join(scratch, "ci-box"), { recursive: true });
+    // As CLI 0.19 left it: X-Wing key, registered, pqRegistered.
+    const base0 = await generateIdentityKeyPair();
+    const xw = await xwingKeyPair();
+    await new TeamClient({ apiUrl: base, token: plaintext }).uploadPublicKey(base0.publicKey, xw.pqPublicKey);
+    await db.execute({ sql: "INSERT INTO credshare_key_grants (vault_id, api_key_id, wrapped_dek, granted_by, created_at) VALUES (?,?,?,?,?)", args: [vault.id, row.id, "pq1.placeholder", "u_carol", Date.now()] });
+    const file = keyIdentityPath(plaintext);
+    mkdirSync(dirname(file), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(file, JSON.stringify({ apiUrl: base, keyKind: "machine", keyId: row.id, keys: { publicKey: base0.publicKey, secretKey: base0.secretKey, ...xw }, registered: true, pqRegistered: true, createdAt: now, updatedAt: now }), { mode: 0o600 });
+    const { identity } = await ensureApiKeyIdentity(plaintext, { apiUrl: base });
+    expect(bytes(identity.keys.pqSecretKey!)).toBe(64);
+    expect(identity.keys.legacyPqSecretKey).toBe(xw.pqSecretKey);
+    const stored = (await db.execute({ sql: "SELECT pq_public_key FROM api_keys WHERE id = ?", args: [row.id] })).rows[0]!.pq_public_key as string;
+    expect(stored).toBe(identity.keys.pqPublicKey);
+    const left = await db.execute({ sql: "SELECT COUNT(*) AS n FROM credshare_key_grants WHERE api_key_id = ?", args: [row.id] });
+    expect(Number(left.rows[0]!.n)).toBe(1);
+  });
 });
