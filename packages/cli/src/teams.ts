@@ -29,6 +29,7 @@ import {
   keyFingerprint,
   pinStatus,
   parseEnv,
+  needsPqUpgrade,
   type CredentialEndpoint,
   type RemoteVault
 } from "@logicsrc/plugin-credential-sharing";
@@ -405,29 +406,46 @@ export async function whoamiAction(format: OutputFormat): Promise<void> {
  * key, because the web app refuses any other key and the reason is otherwise
  * invisible from the browser.
  */
-/** The portable form of an identity's secrets: `<x25519>` or `<x25519>.<post-quantum>`. */
-export function exportIdentitySecret(keys: { secretKey: string; pqSecretKey?: string }): string {
-  return keys.pqSecretKey ? `${keys.secretKey}.${keys.pqSecretKey}` : keys.secretKey;
+/**
+ * The portable form of an identity's secrets: `<x25519>`, `<x25519>.<post-quantum>`,
+ * or, while an upgraded identity still keeps its X-Wing seed for pq1 grants,
+ * `<x25519>.<ml-kem-1024>.<x-wing>`. Base64 has no dot, so the parts split cleanly.
+ */
+export function exportIdentitySecret(keys: { secretKey: string; pqSecretKey?: string; legacyPqSecretKey?: string }): string {
+  return [keys.secretKey, keys.pqSecretKey, keys.pqSecretKey ? keys.legacyPqSecretKey : undefined].filter(Boolean).join(".");
 }
 
 /** Read that form back (also accepts a whole identity.json). Shape-checked, not verified. */
-export function parseIdentitySecret(raw: string): { secretKey: string; pqSecretKey?: string } {
+export function parseIdentitySecret(raw: string): { secretKey: string; pqSecretKey?: string; legacyPqSecretKey?: string } {
   let text = raw.trim();
-  let pq: string | undefined;
+  let extra: string[] = [];
   if (text.startsWith("{")) {
-    const parsed = JSON.parse(text) as { keys?: { secretKey?: string; pqSecretKey?: string }; secretKey?: string; pqSecretKey?: string };
-    text = parsed.keys?.secretKey ?? parsed.secretKey ?? "";
-    pq = parsed.keys?.pqSecretKey ?? parsed.pqSecretKey ?? undefined;
+    type K = { secretKey?: string; pqSecretKey?: string; legacyPqSecretKey?: string };
+    const parsed = JSON.parse(text) as { keys?: K } & K;
+    const keys = parsed.keys ?? parsed;
+    text = keys.secretKey ?? "";
+    extra = [keys.pqSecretKey, keys.legacyPqSecretKey].filter((v): v is string => Boolean(v));
   } else if (text.includes(".")) {
-    const [a, b, ...rest] = text.split(".");
-    if (rest.length) throw new Error("That is not an identity key (too many parts).");
+    const [a, ...rest] = text.split(".");
+    if (rest.length > 2) throw new Error("That is not an identity key (too many parts).");
     text = a ?? "";
-    pq = b;
+    extra = rest;
   }
-  const key = /^[A-Za-z0-9+/]{43}=$/;
-  if (!key.test(text)) throw new Error("That is not a base64 X25519 secret key.");
-  if (pq !== undefined && !key.test(pq)) throw new Error("The post-quantum half of that identity key is malformed.");
-  return { secretKey: text, ...(pq ? { pqSecretKey: pq } : {}) };
+  const x25519 = /^[A-Za-z0-9+/]{43}=$/;
+  if (!x25519.test(text)) throw new Error("That is not a base64 X25519 secret key.");
+  // Post-quantum parts are told apart by length: 64 bytes is an ML-KEM-1024
+  // seed, 32 bytes the older X-Wing seed.
+  let mlkem: string | undefined;
+  let xwing: string | undefined;
+  for (const part of extra) {
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(part)) throw new Error("The post-quantum half of that identity key is malformed.");
+    const n = Buffer.from(part, "base64").length;
+    if (n === 64 && !mlkem) mlkem = part;
+    else if (n === 32 && !xwing) xwing = part;
+    else throw new Error("The post-quantum half of that identity key is malformed.");
+  }
+  if (mlkem) return { secretKey: text, pqSecretKey: mlkem, ...(xwing ? { legacyPqSecretKey: xwing } : {}) };
+  return { secretKey: text, ...(xwing ? { pqSecretKey: xwing } : {}) };
 }
 
 export async function teamsKeyAction(): Promise<void> {
@@ -454,8 +472,12 @@ export async function teamsKeyAction(): Promise<void> {
   // With a post-quantum key the identity is both secrets, joined by a dot (base64
   // has none): `teams key --import` and the web app's vault page take either form.
   process.stdout.write(`${exportIdentitySecret(identity.keys)}\n`);
-  if (!identity.keys.pqSecretKey) {
-    console.error("This identity has no post-quantum key yet. Add one: logicsrc teams pq-upgrade");
+  if (needsPqUpgrade(identity.keys)) {
+    console.error(
+      identity.keys.pqSecretKey
+        ? "This identity's post-quantum key is the older X-Wing (ML-KEM-768) one. Move it to ML-KEM-1024: logicsrc teams pq-upgrade"
+        : "This identity has no post-quantum key yet. Add one: logicsrc teams pq-upgrade"
+    );
   }
   console.error(
     `Your identity secret key. Paste it on a vault page at ${origin}/dashboard to read values in the browser. ` +

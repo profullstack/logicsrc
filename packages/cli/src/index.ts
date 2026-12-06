@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateAccountPolicy, scoreAccountActionRisk } from "@logicsrc/account-core";
 import { Command } from "commander";
-import { createCredentialEngine, listCredentialProviders, logicsrcHome, type CredentialEndpoint } from "@logicsrc/plugin-credential-sharing";
+import { createCredentialEngine, envApiKey, listCredentialProviders, logicsrcHome, readActiveKeyIdentity, type CredentialEndpoint } from "@logicsrc/plugin-credential-sharing";
 import { listEmailAccountProviders } from "@logicsrc/plugin-email-accounts";
 import { discoverFeeds, listFeedProviders, probeSite, renderDiscoveryOutput, validateFeed, type FeedKind, type FeedOutputFormat } from "@logicsrc/plugin-feed-discovery";
 import { listSocialAccountProviders } from "@logicsrc/plugin-social-accounts";
@@ -41,7 +41,7 @@ import { registerPasswdCommand } from "./passwd.js";
 import { sshAgentAction, sshListAction, sshPullAction, sshPushAction } from "./ssh.js";
 import { credentialsRotateAction } from "./rotate.js";
 import { teamsQueueDueAction, teamsRotateFromQueue, teamsRotateKeysAction, teamsRotationAction, teamsRotationApproveAction, teamsRotationSetAction } from "./rotate-keys.js";
-import { teamsAuditAction, teamsKeyImportAction, teamsPqUpgradeAction, teamsRekeyAction, teamsRotateIdentityAction } from "./hardening.js";
+import { autoPqUpgrade, teamsAuditAction, teamsKeyImportAction, teamsPqUpgradeAction, teamsRekeyAction, teamsRotateIdentityAction } from "./hardening.js";
 import { teamsCleanAction } from "./vault-clean.js";
 import { boards, tasks } from "./fixtures.js";
 import { print, type OutputFormat } from "./format.js";
@@ -1122,16 +1122,20 @@ teams
   .command("pq-upgrade")
   .option("--status", "Only report: is a post-quantum key registered, and how many of your grants use it")
   .option("--format <format>", "table, json, or markdown", "table")
-  .description("Add a post-quantum key to your identity and re-seal your vault grants in the hybrid X25519 + ML-KEM-768 wrap.")
+  .description("Add an ML-KEM-1024 post-quantum key to your identity (or move an X-Wing one to it) and re-seal your vault grants in the hybrid X25519 + ML-KEM-1024 wrap.")
   .addHelpText(
     "after",
     `
 A vault key used to be sealed to each member with X25519 alone, which a large
 quantum computer breaks. After this, your grants need a second, post-quantum
-secret (X-Wing: X25519 + ML-KEM-768, FIPS 203) to open as well.
+secret (ML-KEM-1024, FIPS 203, the CNSA 2.0 parameter set) to open as well.
 
-Run it on the machine that holds your identity. The previous identity.json is
-copied aside first. Then:
+An identity upgraded on 2026-12-04..06 holds an X-Wing (ML-KEM-768) key; CLI
+0.20.0 moves it to ML-KEM-1024 on its own at the next teams command, keeping the
+X-Wing seed so grants not yet re-sealed still open.
+
+Run it on the machine that holds your identity. The previous identity.json and
+the grants being replaced are copied aside first. Then:
   logicsrc teams key | ssh other 'logicsrc teams key --import'   other machines need the full key
   logicsrc teams rekey <team> --all                              new vault keys, so an old recorded grant opens nothing
 
@@ -1492,7 +1496,12 @@ program.hook("preAction", async (_root, actionCommand) => {
   let top: Command = actionCommand;
   while (top.parent && top.parent !== program) top = top.parent;
   if (API_KEY_COMMANDS.has(top.name())) await prepareApiKeyAuth();
+  // An identity holding the 2026-12-04 X-Wing (ML-KEM-768) key moves to
+  // ML-KEM-1024 before the command runs (never failing it). Person logins only.
+  if (PQ_AUTO_COMMANDS.has(top.name()) && !PQ_AUTO_SKIP.has(actionCommand.name()) && !envApiKey() && !readActiveKeyIdentity()) await autoPqUpgrade();
 });
+const PQ_AUTO_COMMANDS = new Set(["teams", "secrets", "credentials"]);
+const PQ_AUTO_SKIP = new Set(["pq-upgrade", "key", "rotate-identity", "login", "logout"]);
 
 registerOpenContextCommands(program);
 registerOpenCredsCommands(program);

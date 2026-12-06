@@ -12,6 +12,7 @@
   "dependencies": {
     "@logicsrc/account-core": "file:../../packages/account-core",
     "@logicsrc/plugin-core": "file:../../packages/plugin-core",
+    "@noble/post-quantum": "0.7.1",
     "libsodium-wrappers": "^0.8.4"
   },
   "devDependencies": {

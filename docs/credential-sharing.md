@@ -241,7 +241,7 @@ passing `.env` files over chat. It is addressed as `team:<team-slug>/<vault-name
 The server (`commandboard-api`, routes under `/api/credshare`) is a **zero-knowledge
 relay for secret values**. It stores only:
 
-- member identity **public keys** (X25519, plus a post-quantum X-Wing key; see below),
+- member identity **public keys** (X25519, plus a post-quantum ML-KEM-1024 key; see below),
 - the vault **data-encryption key (DEK) sealed to each member's public key**
   (`crypto_box_seal`), one wrapped copy per member,
 - secret **ciphertext + nonce** (`crypto_secretbox`), plus a salted fingerprint
@@ -252,38 +252,75 @@ teammate access = an existing member unwraps the DEK with their private key and
 re-wraps (seals) it to the new member's public key. The private key lives only in
 `~/.config/logicsrc/identity.json` (mode 0600) and is never uploaded.
 
-### Post-quantum grants (CLI 0.19.0)
+### Post-quantum grants (ML-KEM-1024, CLI 0.20.0)
 
-Secret values were already encrypted with a 256-bit symmetric key
-(XSalsa20-Poly1305), which a quantum computer does not meaningfully weaken. The
-exposed part was the wrap: a DEK sealed with X25519 alone can be recorded today
-and opened once a large quantum computer exists.
+Secret values are encrypted with a 256-bit symmetric key (XSalsa20-Poly1305).
+A quantum computer does not meaningfully weaken that: Grover's search at best
+halves the exponent, which is NIST security category 5. The exposed part was the
+wrap: a DEK sealed with X25519 alone can be recorded today and opened once a
+large quantum computer exists.
 
-An identity now also holds a **post-quantum keypair**: X-Wing, the hybrid of
-X25519 and ML-KEM-768 (FIPS 203) that libsodium ships. When a member has one,
-their copy of the DEK is wrapped twice and needs **both** secret keys to open:
+An identity also holds a **post-quantum keypair: ML-KEM-1024** (FIPS 203,
+NIST category 5, the parameter set NSA's CNSA 2.0 names for key establishment).
+When a member has one, their copy of the DEK is wrapped twice and needs **both**
+secret keys to open:
 
 ```
 inner   = crypto_box_seal(DEK, identity X25519 public key)
-ct, ss  = X-Wing.encapsulate(post-quantum public key)
-key     = BLAKE2b-256("logicsrc/wrap/pq1" || ss || ct || pqPublic || identityPublic)
-wrapped = "pq1." + base64(ct || nonce || secretbox(inner, nonce, key))
+ct, ss  = ML-KEM-1024.encapsulate(post-quantum public key)
+key     = BLAKE2b-256("logicsrc/wrap/pq2" || ss || ct || pqPublic || identityPublic)
+wrapped = "pq2." + base64(ct || nonce || secretbox(inner, nonce, key))
 ```
 
-The inner layer keeps the grant bound to the X25519 key teammates pin, so a
-server that swaps in its own post-quantum key gains nothing. A member with no
-post-quantum key still gets the plain sealed box, and old grants still open.
+It is a hybrid by nesting: the grant holds as long as EITHER X25519 or
+ML-KEM-1024 does. The inner layer also keeps the grant bound to the X25519 key
+teammates pin, so a server that swaps in its own post-quantum key gains nothing.
+A member with no post-quantum key still gets the plain sealed box, and old
+grants still open. The post-quantum secret is stored as the 64-byte ML-KEM seed,
+drawn independently of the X25519 secret. ML-KEM-1024 comes from
+`@noble/post-quantum` (CLI and, bundled as `/mlkem1024.js`, the web app);
+everything else from libsodium.
 
-- **New identities and machine keys** get a post-quantum key automatically.
-- **An existing identity** adds one with `logicsrc teams pq-upgrade`, which
-  re-seals every grant the member holds. It is explicit because other copies of
-  the identity (a second machine, a key pasted into the web app) then need the
-  full key: `logicsrc teams key` prints both halves, `logicsrc teams key
-  --import` reads them.
-- **Then re-key** (`logicsrc teams rekey <team> --all`). The upgrade re-seals the
-  *same* vault keys; a grant someone recorded earlier still wraps them under
-  X25519 alone. A re-key issues new vault keys, so that recording opens nothing.
-- `logicsrc teams pq-upgrade --status` reports how many of your grants are hybrid.
+**What changed on 2026-12-06 (pq1 -> pq2).** The first post-quantum release
+(CLI 0.19.0, 2026-12-04) used **X-Wing (X25519 + ML-KEM-768)**, the KEM libsodium
+ships, under the prefix `pq1.` and context `logicsrc/wrap/pq1`. ML-KEM-768 is NIST
+category 3, below the category 5 of the 256-bit value encryption, so the KEM
+was the weaker link; ML-KEM-1024 closes that gap. Compatibility:
+
+- `pq1.` grants are still **read** everywhere (CLI and web), and still written to
+  a teammate whose registered key is X-Wing until their client upgrades.
+- CLI 0.20.0 moves an identity holding an X-Wing key to ML-KEM-1024 **on its own**
+  at the next `teams`/`secrets`/`credentials` command: new key on disk first
+  (old `identity.json` copied to `identity.bak-NNN.json`, the grants being replaced
+  copied to `pq-grants.bak-NNN.json`, both 0600), the X-Wing seed kept as
+  `legacyPqSecretKey` so nothing becomes unopenable, then the key registered and
+  every grant re-sealed as `pq2.` (each one opened again before it is sent). No
+  password is involved; `LOGICSRC_PQ_AUTO_UPGRADE=off` skips it, and
+  `logicsrc teams pq-upgrade` does the same by hand. Machine keys move on their
+  next command and keep their grants.
+- The server accepts exactly one post-quantum key change without a rotation:
+  X-Wing to ML-KEM-1024, with proof of the X25519 key. Never back.
+- The portable key (`logicsrc teams key`) is `<x25519>.<ml-kem-1024>` or, while
+  the X-Wing seed is kept, `<x25519>.<ml-kem-1024>.<x-wing>`. Re-paste it in
+  browsers and re-import it on other machines after the upgrade.
+
+**CNSA 2.0, stated honestly.** The KEM parameter set matches what CNSA 2.0
+specifies for key establishment. LogicSRC as a whole is **not** CNSA 2.0
+compliant and does not claim to be: values use XSalsa20-Poly1305 rather than
+AES-256, hashing is BLAKE2b rather than SHA-384/512, the hybrid keeps X25519,
+and the libraries are not FIPS 140-3 validated modules.
+
+- **New identities and machine keys** get an ML-KEM-1024 key automatically.
+- **An identity with no post-quantum key** adds one with `logicsrc teams pq-upgrade`,
+  which re-seals every grant the member holds. That first step stays explicit,
+  because other copies of the identity (a second machine, a key pasted into the
+  web app) then need the full key: `logicsrc teams key` prints it,
+  `logicsrc teams key --import` reads it.
+- **Then re-key** (`logicsrc teams rekey <team> --all`). An upgrade re-seals the
+  *same* vault keys; a grant someone recorded earlier still wraps them under the
+  older scheme. A re-key issues new vault keys, so that recording opens nothing.
+- `logicsrc teams pq-upgrade --status` reports your key type and how many of your
+  grants are ML-KEM-1024, X-Wing or classical.
 
 What this does not do: a secret **value** captured from an old database copy
 together with its old grant stays as exposed as it was. Rotate values that

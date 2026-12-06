@@ -192,7 +192,7 @@
       await Promise.all(Array.from({ length: Math.min(6, grants.length) }, worker));
       if (signal.aborted) return { cancelled: true, records: [] };
       if (!opened && pqLocked) {
-        throw new Error("Your vaults are sealed with post-quantum encryption and the key you pasted is the older, shorter one. Run `logicsrc teams key` again (CLI 0.19.0 or later) on the machine that upgraded and paste the full key.");
+        throw new Error("Your vaults are sealed with post-quantum encryption and the key you pasted is the older, shorter one. Run `logicsrc teams key` again (CLI 0.20.0 or later) on the machine that upgraded and paste the full key.");
       }
       out.sort(function (a, b) {
         return a.team.localeCompare(b.team) || a.vault.localeCompare(b.vault) || a.name.localeCompare(b.name);
@@ -202,6 +202,7 @@
       zero(na, pk);
       zero(na, sk);
       if (id && id.pq) zero(na, id.pq);
+      if (id && id.pqLegacy) zero(na, id.pqLegacy);
     }
   }
 

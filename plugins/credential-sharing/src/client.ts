@@ -16,7 +16,7 @@ export interface RemoteUser {
   id: string;
   email: string;
   publicKey: string | null;
-  /** Post-quantum (X-Wing) public key; absent on servers before 2026-12, null until registered. */
+  /** Post-quantum public key (ML-KEM-1024, or a legacy X-Wing one); absent on servers before 2026-12, null until registered. */
   pqPublicKey?: string | null;
 }
 

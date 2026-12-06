@@ -129,7 +129,7 @@ export async function dashboardHandler(req, res) {
   res.set("Cache-Control", "no-store");
   res.type("html").send(page({
     title: "LogicSRC ▸ teams",
-    body: `${body}<script src="/vendor/libsodium.js" defer></script><script src="/vendor/libsodium-wrappers.js" defer></script><script src="/identity-key.js" defer></script><script src="/vault-bulk.js" defer></script>`,
+    body: `${body}<script src="/vendor/libsodium.js" defer></script><script src="/vendor/libsodium-wrappers.js" defer></script><script src="/mlkem1024.js" defer></script><script src="/identity-key.js" defer></script><script src="/vault-bulk.js" defer></script>`,
     head: `<script src="/pins.js" defer></script>`
   }));
 }

@@ -1,5 +1,5 @@
 import { TeamClient, TeamApiError } from "./client.js";
-import { generateIdentityKeyPair, generatePqKeyPair, publicKeyForSecret } from "./crypto.js";
+import { generateIdentityKeyPair, needsPqUpgrade, publicKeyForSecret, upgradePqKeys } from "./crypto.js";
 import { keyIdentityPath, readIdentity, writeKeyIdentity, type LocalIdentity } from "./identity.js";
 
 /**
@@ -119,8 +119,10 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
   // An identity from before post-quantum keys gains one here. It is written to
   // disk BEFORE the server learns the public half: a grant sealed to a key whose
   // secret was lost in a crash could never be opened.
-  if (!keys.pqSecretKey) {
-    keys = { ...keys, ...(await generatePqKeyPair()) };
+  // An X-Wing (ML-KEM-768) key from CLI 0.19 moves to ML-KEM-1024 the same way,
+  // keeping its X-Wing seed so grants still in the pq1 wrap keep opening.
+  if (needsPqUpgrade(keys)) {
+    keys = await upgradePqKeys(keys);
     writeKeyIdentity({ ...base, keyKind: "machine", team: me.key.team ?? undefined, keys, registered: Boolean(existing?.registered) }, file);
   }
   let pqRegistered = Boolean(keys.pqPublicKey && me.user.pqPublicKey === keys.pqPublicKey);
