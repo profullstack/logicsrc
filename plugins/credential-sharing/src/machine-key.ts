@@ -57,10 +57,11 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
     existing.apiUrl === apiUrl &&
     !options.reregister &&
     (existing.keyKind === "user" ||
-      // A machine identity from before post-quantum keys falls through once, to
-      // gain one and register it. A machine key lives on one machine, so adding
-      // the key here cannot strand a copy of the identity somewhere else.
-      (existing.keys?.secretKey && existing.pqRegistered && (await publicKeyForSecret(existing.keys.secretKey)) === existing.keys.publicKey))
+      // A machine identity from before post-quantum keys, or holding the
+      // 2026-12-04 X-Wing (ML-KEM-768) one, falls through once, to gain an
+      // ML-KEM-1024 key and register it. A machine key lives on one machine, so
+      // this cannot strand a copy of the identity somewhere else.
+      (existing.keys?.secretKey && existing.pqRegistered && !needsPqUpgrade(existing.keys) && (await publicKeyForSecret(existing.keys.secretKey)) === existing.keys.publicKey))
   ) {
     if (options.persistToken && existing.apiToken !== token) {
       const next = { ...existing, apiToken: token };
