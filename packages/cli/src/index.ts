@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateAccountPolicy, scoreAccountActionRisk } from "@logicsrc/account-core";
 import { Command } from "commander";
-import { createCredentialEngine, envApiKey, listCredentialProviders, logicsrcHome, readActiveKeyIdentity, type CredentialEndpoint } from "@logicsrc/plugin-credential-sharing";
+import { createCredentialEngine, envApiKey, envIdentityKey, listCredentialProviders, logicsrcHome, readActiveKeyIdentity, type CredentialEndpoint } from "@logicsrc/plugin-credential-sharing";
 import { listEmailAccountProviders } from "@logicsrc/plugin-email-accounts";
 import { discoverFeeds, listFeedProviders, probeSite, renderDiscoveryOutput, validateFeed, type FeedKind, type FeedOutputFormat } from "@logicsrc/plugin-feed-discovery";
 import { listSocialAccountProviders } from "@logicsrc/plugin-social-accounts";
@@ -1098,6 +1098,12 @@ Examples:
   logicsrc teams key               print it
   logicsrc teams key | pbcopy      straight to the clipboard (macOS; wl-copy / xclip on Linux)
   logicsrc teams key --import < key   use a key copied from your other machine (must be the registered one)
+
+With LOGICSRC_API_KEY set to a machine key, it prints that key's own identity
+instead. On a box that loses its files between runs (an agent sandbox, an
+ephemeral CI runner), store it once as LOGICSRC_IDENTITY_KEY next to
+LOGICSRC_API_KEY: every later run uses the same identity, and no secret is
+written to disk.
 `
   )
   .option("--import", "Read an identity secret key (or identity.json) from stdin and use it on this machine")
@@ -1139,7 +1145,12 @@ the grants being replaced are copied aside first. Then:
   logicsrc teams key | ssh other 'logicsrc teams key --import'   other machines need the full key
   logicsrc teams rekey <team> --all                              new vault keys, so an old recorded grant opens nothing
 
-New identities and machine keys get a post-quantum key without this command.`
+New identities and machine keys get a post-quantum key without this command.
+
+With LOGICSRC_IDENTITY_KEY set (an agent or CI box whose files do not survive),
+nothing is changed or registered: it prints the identity with an ML-KEM-1024 key
+added. Store that as the new LOGICSRC_IDENTITY_KEY; the next command run with it
+registers the public key. Repeating it on a fresh box never orphans a grant.`
   )
   .action((options) => teamsPqUpgradeAction({ status: Boolean(options.status), format: options.format as OutputFormat }));
 
@@ -1498,7 +1509,7 @@ program.hook("preAction", async (_root, actionCommand) => {
   if (API_KEY_COMMANDS.has(top.name())) await prepareApiKeyAuth();
   // An identity holding the 2026-12-04 X-Wing (ML-KEM-768) key moves to
   // ML-KEM-1024 before the command runs (never failing it). Person logins only.
-  if (PQ_AUTO_COMMANDS.has(top.name()) && !PQ_AUTO_SKIP.has(actionCommand.name()) && !envApiKey() && !readActiveKeyIdentity()) await autoPqUpgrade();
+  if (PQ_AUTO_COMMANDS.has(top.name()) && !PQ_AUTO_SKIP.has(actionCommand.name()) && !envApiKey() && !envIdentityKey() && !readActiveKeyIdentity()) await autoPqUpgrade();
 });
 const PQ_AUTO_COMMANDS = new Set(["teams", "secrets", "credentials"]);
 const PQ_AUTO_SKIP = new Set(["pq-upgrade", "key", "rotate-identity", "login", "logout"]);

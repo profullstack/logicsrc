@@ -4,6 +4,9 @@ import {
   checkAndPinKey,
   decryptValue,
   encryptValue,
+  envApiKey,
+  envIdentityKey,
+  keyIdentityPath,
   fingerprintValue,
   fingerprintsEqual,
   generateIdentityKeyPair,
@@ -28,7 +31,7 @@ import {
   type RemoteVault,
   type TeamClient
 } from "@logicsrc/plugin-credential-sharing";
-import { authedClient, parseIdentitySecret, splitVaultName, vaultName } from "./teams.js";
+import { authedClient, exportIdentitySecret, parseIdentitySecret, splitVaultName, vaultName } from "./teams.js";
 import { print, type OutputFormat } from "./format.js";
 
 /**
@@ -94,6 +97,38 @@ export function backupIdentityFile(file = identityPath()): string | null {
 }
 
 // ------------------------------------------------------------------ pq-upgrade
+
+/**
+ * `pq-upgrade` with LOGICSRC_IDENTITY_KEY set: the identity lives in a secret
+ * store, not on this box, so nothing is written or registered here. It prints
+ * the identity with an ML-KEM-1024 key added; the caller stores that in place
+ * of the old value, and the next command run with it registers the new public
+ * key (ensureApiKeyIdentity). Until then nothing changed anywhere, so a run that
+ * dies before the key is stored loses nothing and orphans no grant.
+ */
+async function printUpgradedEnvKey(): Promise<void> {
+  const token = envApiKey();
+  const stored = token ? readIdentity(keyIdentityPath(token)) : undefined;
+  if (stored?.keyKind === "user") {
+    throw new Error(
+      "LOGICSRC_IDENTITY_KEY here is a person's identity. Its post-quantum upgrade re-seals that person's grants and needs the " +
+        "identity challenge: run logicsrc teams pq-upgrade on a machine with the person's login, then store the new `logicsrc teams key` output."
+    );
+  }
+  const current = parseIdentitySecret(envIdentityKey() ?? "");
+  if (!needsPqUpgrade(current)) {
+    process.stdout.write(`${exportIdentitySecret(current)}\n`);
+    console.error("LOGICSRC_IDENTITY_KEY already holds an ML-KEM-1024 key; nothing to do (printed unchanged).");
+    return;
+  }
+  const upgraded = await upgradePqKeys({ publicKey: "", ...current });
+  process.stdout.write(`${exportIdentitySecret(upgraded)}\n`);
+  console.error(
+    "That is LOGICSRC_IDENTITY_KEY with an ML-KEM-1024 post-quantum key added. Store it in place of the old value. " +
+      "Nothing changed on the server: the next logicsrc command run with the new value registers its public key. " +
+      "Each run of this prints a NEW key, so store one and use only that one. Grants made before stay classical until re-granted."
+  );
+}
 
 /**
  * `logicsrc teams pq-upgrade`: give an existing identity an ML-KEM-1024
@@ -242,6 +277,10 @@ export async function runPqUpgrade(
 }
 
 export async function teamsPqUpgradeAction(options: { status?: boolean; batchSize?: number; format: OutputFormat }): Promise<void> {
+  if (!options.status && envIdentityKey()) {
+    await printUpgradedEnvKey();
+    return;
+  }
   const { client, identity } = personClient();
   if (options.status) {
     const me = await client.me();
