@@ -22,6 +22,9 @@ import {
   decryptValue,
   ensureApiKeyIdentity,
   envApiKey,
+  envIdentityKey,
+  keyIdentityPath,
+  parseIdentitySecret,
   setActiveKey,
   activeKeyPath,
   readActiveKeyIdentity,
@@ -30,6 +33,7 @@ import {
   pinStatus,
   parseEnv,
   needsPqUpgrade,
+  type IdentityKeyPair,
   type CredentialEndpoint,
   type RemoteVault
 } from "@logicsrc/plugin-credential-sharing";
@@ -270,7 +274,38 @@ export async function prepareApiKeyAuth(): Promise<void> {
       `Registered this machine's identity for API key "${identity.keyName}" (${result.file}). ` +
         `A member can now grant it a vault: logicsrc teams grant ${identity.team ?? "<team>"} <project> <env> --key ${identity.keyName}`
     );
+    if (identity.keySource !== "env") {
+      console.error(
+        "If this box does not keep its files between runs (an agent sandbox, an ephemeral CI runner), store the identity now: " +
+          "logicsrc teams key   then set its output as LOGICSRC_IDENTITY_KEY in your platform's secret store."
+      );
+    }
   }
+  if (result.pqUpgradeNeeded) {
+    console.error(
+      "LOGICSRC_IDENTITY_KEY has no ML-KEM-1024 post-quantum key, so new grants to it stay classical. " +
+        "Run once: logicsrc teams pq-upgrade   and store the key it prints as LOGICSRC_IDENTITY_KEY."
+    );
+  }
+}
+
+/**
+ * The identity an API key acts with on this run, secrets included: the key's
+ * own file for a machine key, LOGICSRC_IDENTITY_KEY when that is set.
+ * Undefined for a person's key without LOGICSRC_IDENTITY_KEY (it uses identity.json).
+ */
+function apiKeyIdentityKeys(): { keys: IdentityKeyPair; label: string; kind?: string } | undefined {
+  const token = envApiKey();
+  const stored = token ? readIdentity(keyIdentityPath(token)) : readActiveKeyIdentity();
+  const env = envIdentityKey();
+  if (env) {
+    const secrets = parseIdentitySecret(env);
+    return { keys: { ...(stored?.keys ?? { publicKey: "" }), ...secrets } as IdentityKeyPair, label: "LOGICSRC_IDENTITY_KEY", kind: stored?.keyKind };
+  }
+  if (stored?.keyKind === "machine" && stored.keys?.secretKey) {
+    return { keys: stored.keys, label: `machine key "${stored.keyName ?? "?"}"`, kind: "machine" };
+  }
+  return undefined;
 }
 
 /** `logicsrc login --api-key` (or --token with a machine key): store the key and its own identity on this box. */
@@ -415,40 +450,22 @@ export function exportIdentitySecret(keys: { secretKey: string; pqSecretKey?: st
   return [keys.secretKey, keys.pqSecretKey, keys.pqSecretKey ? keys.legacyPqSecretKey : undefined].filter(Boolean).join(".");
 }
 
-/** Read that form back (also accepts a whole identity.json). Shape-checked, not verified. */
-export function parseIdentitySecret(raw: string): { secretKey: string; pqSecretKey?: string; legacyPqSecretKey?: string } {
-  let text = raw.trim();
-  let extra: string[] = [];
-  if (text.startsWith("{")) {
-    type K = { secretKey?: string; pqSecretKey?: string; legacyPqSecretKey?: string };
-    const parsed = JSON.parse(text) as { keys?: K } & K;
-    const keys = parsed.keys ?? parsed;
-    text = keys.secretKey ?? "";
-    extra = [keys.pqSecretKey, keys.legacyPqSecretKey].filter((v): v is string => Boolean(v));
-  } else if (text.includes(".")) {
-    const [a, ...rest] = text.split(".");
-    if (rest.length > 2) throw new Error("That is not an identity key (too many parts).");
-    text = a ?? "";
-    extra = rest;
-  }
-  const x25519 = /^[A-Za-z0-9+/]{43}=$/;
-  if (!x25519.test(text)) throw new Error("That is not a base64 X25519 secret key.");
-  // Post-quantum parts are told apart by length: 64 bytes is an ML-KEM-1024
-  // seed, 32 bytes the older X-Wing seed.
-  let mlkem: string | undefined;
-  let xwing: string | undefined;
-  for (const part of extra) {
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(part)) throw new Error("The post-quantum half of that identity key is malformed.");
-    const n = Buffer.from(part, "base64").length;
-    if (n === 64 && !mlkem) mlkem = part;
-    else if (n === 32 && !xwing) xwing = part;
-    else throw new Error("The post-quantum half of that identity key is malformed.");
-  }
-  if (mlkem) return { secretKey: text, pqSecretKey: mlkem, ...(xwing ? { legacyPqSecretKey: xwing } : {}) };
-  return { secretKey: text, ...(xwing ? { pqSecretKey: xwing } : {}) };
-}
+/** Read that form back (also accepts a whole identity.json). Lives in the plugin: LOGICSRC_IDENTITY_KEY uses it too. */
+export { parseIdentitySecret };
 
 export async function teamsKeyAction(): Promise<void> {
+  // With an API key: print the identity THAT key acts with. A machine key's
+  // own keypair is what an agent stores as LOGICSRC_IDENTITY_KEY.
+  const fromKey = apiKeyIdentityKeys();
+  if (fromKey) {
+    process.stdout.write(`${exportIdentitySecret(fromKey.keys)}\n`);
+    if (needsPqUpgrade(fromKey.keys)) console.error("This identity has no ML-KEM-1024 post-quantum key yet. Add one: logicsrc teams pq-upgrade");
+    console.error(
+      `The identity secret key of ${fromKey.label}. Store it as LOGICSRC_IDENTITY_KEY in a secret store that outlives this box, ` +
+        "never in a file, chat or ticket: anyone holding it (with the API key) can read what the key is granted."
+    );
+    return;
+  }
   const identity = readIdentity();
   if (!identity?.keys?.secretKey) {
     throw new Error(`No identity key on this machine (${identityPath()}). Run "logicsrc login" first.`);

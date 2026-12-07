@@ -134,6 +134,8 @@ export {
   envApiUrl,
   resolveApiUrl,
   envApiKey,
+  envIdentityKey,
+  parseIdentitySecret,
   apiKeyPrefix,
   keyIdentityPath,
   activeKeyPath,

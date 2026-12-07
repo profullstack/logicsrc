@@ -478,6 +478,40 @@ logicsrc keys list                 # scope, expiry, whether the box registered y
 logicsrc keys revoke dev2-deploy   # 401 from now on; its grants are deleted
 ```
 
+### Agents and boxes that lose their files: `LOGICSRC_IDENTITY_KEY`
+
+An agent sandbox rebuilt on every wake, or an ephemeral CI runner, loses
+`keys/<prefix>.json` between runs. A new keypair each run would be refused
+(the key already registered one), and `--reregister` drops every grant. So keep
+the identity where the platform keeps secrets, not in a file:
+
+```bash
+# First run only: register, then print the key's identity and store it as a secret
+LOGICSRC_API_KEY=lsk_… logicsrc whoami
+LOGICSRC_API_KEY=lsk_… logicsrc teams key        # store the output as LOGICSRC_IDENTITY_KEY
+
+# Every run after: both values come from the secret store
+LOGICSRC_API_KEY=lsk_… LOGICSRC_IDENTITY_KEY=… logicsrc teams pull acme web prod --env .env
+```
+
+With `LOGICSRC_IDENTITY_KEY` set the CLI never generates or upgrades a key and
+never writes a secret to disk (the key file holds only public halves). A value
+that is not the registered identity, or that would swap a registered
+post-quantum key for another, is refused rather than re-registered, so a
+repeat on a fresh sandbox can neither orphan a grant nor pile up keys.
+
+Post-quantum upgrade of such an identity is two steps, and only the second
+touches the server: `logicsrc teams pq-upgrade` (with `LOGICSRC_IDENTITY_KEY`
+set) prints the identity with an ML-KEM-1024 key added; store that in place of
+the old value, and the next command run with it registers the public key. A
+printout that is never stored changes nothing. Grants made before stay
+classical until re-granted.
+
+Treat a key an agent has handled as exposed: what an agent pastes into a shell
+outlives the shell in its transcript. Rotate those secrets at the provider
+(`logicsrc teams rotate-keys`), and re-key the vault (`logicsrc teams rekey`)
+when the identity itself may have leaked.
+
 The same keys are in the web app (**Settings ▸ API keys**: kind, team, vaults,
 read-only, expiry; a vault page grants a machine key in the browser after
 unlock), in the API (`GET|POST /api/keys`, `DELETE /api/keys/:id`,

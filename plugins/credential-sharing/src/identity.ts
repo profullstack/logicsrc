@@ -39,6 +39,12 @@ export interface LocalIdentity {
   pqRegistered?: boolean;
   /** An ML-KEM-1024 upgrade registered the new key but has not re-sealed every grant yet. */
   pqResealPending?: boolean;
+  /**
+   * "env": the secret keys come from `LOGICSRC_IDENTITY_KEY` on every run and
+   * this file holds only the public halves. For agents and CI whose disk does
+   * not survive between runs: the identity lives in the platform's secret store.
+   */
+  keySource?: "env";
 }
 
 /**
@@ -200,6 +206,68 @@ export function envApiKey(): string | undefined {
   return value ? value : undefined;
 }
 
+/**
+ * `LOGICSRC_IDENTITY_KEY`: an identity's secret keys in the portable form
+ * `logicsrc teams key` prints (`<x25519>[.<ml-kem-1024>[.<x-wing>]]`).
+ *
+ * Set beside `LOGICSRC_API_KEY` on a box whose files do not survive (an agent
+ * sandbox rebuilt on every wake, an ephemeral CI runner), so the same identity
+ * comes back each run instead of a new keypair that orphans every grant.
+ */
+export function envIdentityKey(): string | undefined {
+  const value = process.env.LOGICSRC_IDENTITY_KEY?.trim();
+  return value ? value : undefined;
+}
+
+/**
+ * Read the portable identity secret back (also accepts a whole identity.json).
+ * Shape-checked, not verified: callers derive the public keys and compare.
+ */
+export function parseIdentitySecret(raw: string): { secretKey: string; pqSecretKey?: string; legacyPqSecretKey?: string } {
+  let text = raw.trim();
+  let extra: string[] = [];
+  if (text.startsWith("{")) {
+    type K = { secretKey?: string; pqSecretKey?: string; legacyPqSecretKey?: string };
+    const parsed = JSON.parse(text) as { keys?: K } & K;
+    const keys = parsed.keys ?? parsed;
+    text = keys.secretKey ?? "";
+    extra = [keys.pqSecretKey, keys.legacyPqSecretKey].filter((v): v is string => Boolean(v));
+  } else if (text.includes(".")) {
+    const [a, ...rest] = text.split(".");
+    if (rest.length > 2) throw new Error("That is not an identity key (too many parts).");
+    text = a ?? "";
+    extra = rest;
+  }
+  const x25519 = /^[A-Za-z0-9+/]{43}=$/;
+  if (!x25519.test(text)) throw new Error("That is not a base64 X25519 secret key.");
+  // Post-quantum parts are told apart by length: 64 bytes is an ML-KEM-1024
+  // seed, 32 bytes the older X-Wing seed.
+  let mlkem: string | undefined;
+  let xwing: string | undefined;
+  for (const part of extra) {
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(part)) throw new Error("The post-quantum half of that identity key is malformed.");
+    const n = Buffer.from(part, "base64").length;
+    if (n === 64 && !mlkem) mlkem = part;
+    else if (n === 32 && !xwing) xwing = part;
+    else throw new Error("The post-quantum half of that identity key is malformed.");
+  }
+  if (mlkem) return { secretKey: text, pqSecretKey: mlkem, ...(xwing ? { legacyPqSecretKey: xwing } : {}) };
+  return { secretKey: text, ...(xwing ? { pqSecretKey: xwing } : {}) };
+}
+
+/** Put the secrets from LOGICSRC_IDENTITY_KEY back beside the public halves an "env" key file holds. */
+function withEnvSecrets(stored: LocalIdentity): LocalIdentity {
+  const raw = envIdentityKey();
+  if (!raw) {
+    throw new Error(
+      "This API key's identity is kept in LOGICSRC_IDENTITY_KEY, which is not set. Set it to the key you stored " +
+        "(the output of `logicsrc teams key` from the first run)."
+    );
+  }
+  const secrets = parseIdentitySecret(raw);
+  return { ...stored, keys: { ...stored.keys, ...secrets } };
+}
+
 /** The display prefix the server stores for a key (and names its identity file after). */
 export function apiKeyPrefix(token: string): string {
   return token.slice(0, 12);
@@ -241,6 +309,9 @@ export function setActiveKey(file: string): void {
  * person); a machine key carries its own.
  */
 function fromKeyIdentity(stored: LocalIdentity, token: string): LocalIdentity & { apiToken: string; email: string } {
+  if (stored.keySource === "env") {
+    return { ...withEnvSecrets(stored), apiToken: token, email: stored.email ?? "" };
+  }
   if (stored.keyKind === "user") {
     const own = readIdentity();
     if (!own?.keys?.secretKey) {

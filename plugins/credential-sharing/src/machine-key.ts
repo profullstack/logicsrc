@@ -1,6 +1,6 @@
 import { TeamClient, TeamApiError } from "./client.js";
-import { generateIdentityKeyPair, needsPqUpgrade, publicKeyForSecret, upgradePqKeys } from "./crypto.js";
-import { keyIdentityPath, readIdentity, writeKeyIdentity, type LocalIdentity } from "./identity.js";
+import { generateIdentityKeyPair, needsPqUpgrade, pqPublicKeyForSecret, pqPublicKeyKind, publicKeyForSecret, upgradePqKeys, type IdentityKeyPair } from "./crypto.js";
+import { envIdentityKey, keyIdentityPath, parseIdentitySecret, readIdentity, writeKeyIdentity, type LocalIdentity } from "./identity.js";
 
 /**
  * Headless auth with an API key (`LOGICSRC_API_KEY`, or `logicsrc login --api-key`).
@@ -27,6 +27,12 @@ export interface EnsureApiKeyOptions {
   reregister?: boolean;
   /** Identity file to use; defaults to keys/<prefix>.json. */
   file?: string;
+  /**
+   * The identity's secret keys (portable `teams key` form). Defaults to
+   * LOGICSRC_IDENTITY_KEY. When given, no keypair is ever generated or
+   * upgraded here and no secret is written to disk: see ensureEnvKeyIdentity.
+   */
+  identityKey?: string;
 }
 
 export interface EnsuredApiKey {
@@ -34,6 +40,12 @@ export interface EnsuredApiKey {
   file: string;
   /** True when this call registered the public key (first use). */
   registeredNow: boolean;
+  /**
+   * The identity from LOGICSRC_IDENTITY_KEY has no ML-KEM-1024 key. It is not
+   * added here (a key made in a sandbox that is thrown away would orphan the
+   * grants sealed to it); `logicsrc teams pq-upgrade` prints an upgraded key to store.
+   */
+  pqUpgradeNeeded?: boolean;
 }
 
 export class ApiKeyAuthError extends Error {
@@ -50,6 +62,8 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
   const file = options.file ?? keyIdentityPath(token);
   const existing = readIdentity(file);
   const apiUrl = options.apiUrl.replace(/\/+$/, "");
+  const identityKey = options.identityKey ?? envIdentityKey();
+  if (identityKey) return ensureEnvKeyIdentity(token, identityKey, file, existing, apiUrl, options);
 
   // Already set up against this server: no network round trip per command.
   if (
@@ -72,15 +86,7 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
   }
 
   const client = new TeamClient({ apiUrl, token });
-  let me: Awaited<ReturnType<TeamClient["me"]>>;
-  try {
-    me = await client.me();
-  } catch (error) {
-    if (error instanceof TeamApiError && error.status === 401) {
-      throw new ApiKeyAuthError(`The API key ${token.slice(0, 12)}… was refused by ${apiUrl}: it is invalid, revoked, or expired.`);
-    }
-    throw error;
-  }
+  const me = await fetchMe(client, token, apiUrl);
 
   const now = new Date().toISOString();
   const base = {
@@ -113,7 +119,9 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
   if (serverKey && serverKey !== keys.publicKey && !options.reregister) {
     throw new ApiKeyAuthError(
       `The machine key "${me.key.name}" already registered an identity from another machine (or a lost ${file}). ` +
-        "Its vault grants are sealed to that identity. To move the key here, run: " +
+        "Its vault grants are sealed to that identity. If this box is rebuilt between runs (an agent sandbox, " +
+        "an ephemeral CI runner), store that identity's `logicsrc teams key` output as LOGICSRC_IDENTITY_KEY instead of a file. " +
+        "To move the key here for good, run: " +
         "logicsrc login --api-key <key> --reregister   (this drops its grants; grant it again afterwards)."
     );
   }
@@ -144,4 +152,146 @@ export async function ensureApiKeyIdentity(token: string, options: EnsureApiKeyO
   };
   writeKeyIdentity(identity, file);
   return { identity, file, registeredNow };
+}
+
+type Me = Awaited<ReturnType<TeamClient["me"]>>;
+
+async function fetchMe(client: TeamClient, token: string, apiUrl: string): Promise<Me> {
+  try {
+    return await client.me();
+  } catch (error) {
+    if (error instanceof TeamApiError && error.status === 401) {
+      throw new ApiKeyAuthError(`The API key ${token.slice(0, 12)}… was refused by ${apiUrl}: it is invalid, revoked, or expired.`);
+    }
+    throw error;
+  }
+}
+
+/** Full keypair from the portable secret: public halves derived, never generated. */
+export async function keysFromIdentitySecret(raw: string): Promise<IdentityKeyPair> {
+  const secrets = parseIdentitySecret(raw);
+  return {
+    ...secrets,
+    publicKey: await publicKeyForSecret(secrets.secretKey),
+    ...(secrets.pqSecretKey ? { pqPublicKey: await pqPublicKeyForSecret(secrets.pqSecretKey) } : {})
+  };
+}
+
+/** The key file of an env identity holds no secret: only what the server already knows. */
+function publicHalves(keys: IdentityKeyPair): IdentityKeyPair {
+  return { publicKey: keys.publicKey, secretKey: "", ...(keys.pqPublicKey ? { pqPublicKey: keys.pqPublicKey } : {}) };
+}
+
+/**
+ * ensureApiKeyIdentity for an identity supplied as LOGICSRC_IDENTITY_KEY.
+ *
+ * Built for a box that loses its files between runs. The rules that make a
+ * repeat on every fresh sandbox safe (idempotent, never orphaning a grant,
+ * never piling up keys):
+ *  - no keypair is generated and no post-quantum key is added: the identity is
+ *    exactly what the secret store holds, the same on every run;
+ *  - a key the server already holds is never replaced by a different one
+ *    (that is what drops grants), unless --reregister is asked for;
+ *  - only public halves are written to disk.
+ */
+async function ensureEnvKeyIdentity(
+  token: string,
+  identityKey: string,
+  file: string,
+  existing: LocalIdentity | undefined,
+  apiUrl: string,
+  options: EnsureApiKeyOptions
+): Promise<EnsuredApiKey> {
+  let keys: IdentityKeyPair;
+  try {
+    keys = await keysFromIdentitySecret(identityKey);
+  } catch (error) {
+    throw new ApiKeyAuthError(`LOGICSRC_IDENTITY_KEY is not a usable identity key: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const pqUpgradeNeeded = needsPqUpgrade(keys);
+  const sameKeys = (stored: LocalIdentity | undefined) =>
+    stored?.keys?.publicKey === keys.publicKey && (stored.keys.pqPublicKey ?? "") === (keys.pqPublicKey ?? "");
+
+  if (
+    existing?.registered &&
+    existing.keySource === "env" &&
+    existing.apiUrl === apiUrl &&
+    !options.reregister &&
+    sameKeys(existing) &&
+    (existing.keyKind === "user" || existing.pqRegistered || !keys.pqPublicKey)
+  ) {
+    if (options.persistToken && existing.apiToken !== token) {
+      const next = { ...existing, apiToken: token };
+      writeKeyIdentity(next, file);
+      return { identity: next, file, registeredNow: false };
+    }
+    return { identity: existing, file, registeredNow: false };
+  }
+
+  const client = new TeamClient({ apiUrl, token });
+  const me = await fetchMe(client, token, apiUrl);
+  const now = new Date().toISOString();
+  const base = {
+    apiUrl,
+    email: me.user.email ?? undefined,
+    userId: me.user.id,
+    keyId: me.key?.id,
+    keyName: me.key?.name,
+    keySource: "env" as const,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+    ...(options.persistToken ? { apiToken: token } : {})
+  };
+
+  if (me.key?.kind !== "machine") {
+    // A person's key: the identity must be the one their account registered.
+    if (me.user.publicKey !== keys.publicKey) {
+      throw new ApiKeyAuthError(
+        `LOGICSRC_IDENTITY_KEY is not the identity registered for ${me.user.email ?? "this account"}` +
+          (me.user.publicKey ? "" : " (it has none yet: run logicsrc login once on a machine that keeps its files)") +
+          ". Store the output of `logicsrc teams key` from the machine that holds it."
+      );
+    }
+    const identity: LocalIdentity = { ...base, keyKind: "user", keys: publicHalves(keys), registered: true };
+    writeKeyIdentity(identity, file);
+    return { identity, file, registeredNow: false, pqUpgradeNeeded };
+  }
+
+  const serverKey = me.user.publicKey;
+  const serverPq = me.user.pqPublicKey ?? null;
+  if (serverKey && serverKey !== keys.publicKey && !options.reregister) {
+    throw new ApiKeyAuthError(
+      `LOGICSRC_IDENTITY_KEY is not the identity registered for machine key "${me.key.name}"; its vault grants are sealed to that one. ` +
+        "Store the `logicsrc teams key` output from the run that registered it, or (dropping its grants) logicsrc login --api-key <key> --reregister."
+    );
+  }
+  // Same X25519 key: never swap a post-quantum key the server holds for a
+  // different (or no) one. The server drops every grant sealed to the old one.
+  if (serverKey === keys.publicKey && !options.reregister && serverPq && serverPq !== (keys.pqPublicKey ?? null)) {
+    throw new ApiKeyAuthError(
+      `Machine key "${me.key.name}" has a different post-quantum key registered (${pqPublicKeyKind(serverPq) ?? "unknown"}) than LOGICSRC_IDENTITY_KEY holds. ` +
+        "Store the full key, all dot-separated parts, from the run that registered it. Replacing it drops the grants sealed to it: " +
+        "logicsrc login --api-key <key> --reregister, then grant the key again."
+    );
+  }
+
+  let registeredNow = false;
+  let pqRegistered = Boolean(keys.pqPublicKey && serverPq === keys.pqPublicKey);
+  const pqToSend = keys.pqPublicKey && !pqRegistered ? keys.pqPublicKey : undefined;
+  if (serverKey !== keys.publicKey || pqToSend) {
+    const reply = await client.uploadPublicKey(keys.publicKey, pqToSend);
+    registeredNow = serverKey !== keys.publicKey;
+    pqRegistered = Boolean(keys.pqPublicKey && reply.pqPublicKey === keys.pqPublicKey);
+  }
+
+  const identity: LocalIdentity = {
+    ...base,
+    keyKind: "machine",
+    team: me.key.team ?? undefined,
+    keys: publicHalves(keys),
+    registered: true,
+    pqRegistered
+  };
+  writeKeyIdentity(identity, file);
+  return { identity, file, registeredNow, pqUpgradeNeeded };
 }
