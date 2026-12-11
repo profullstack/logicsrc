@@ -259,10 +259,21 @@ describe("logicsrc passwd --email", () => {
     await expect(
       changeAllPasswords(
         { noSync: true, email: true },
-        { vault, keyring, recovery: () => server.client, ask: answers(server.inbox[0]!, "00000000"), askNew: async () => "n", say: () => {} }
+        { vault, keyring, recovery: () => server.client, ask: answers(server.inbox[0]!, "00000000", ""), askNew: async () => "n", say: () => {} }
       )
     ).rejects.toThrow(/one-time code/);
     expect(JSON.stringify(vault.readMeta())).toBe(before);
+  }, 60_000);
+
+  it("asks again after a mistyped one-time code instead of ending the reset", async () => {
+    const { server } = await enrolled("a", "b");
+    const said: string[] = [];
+    const r = await changeAllPasswords(
+      { noSync: true, email: true },
+      { vault, keyring, sshDir: join(dir, "nowhere"), recovery: () => server.client, ask: answers(server.inbox[0]!, "00000000", "12345678", "", ""), askNew: async () => "n", say: (l) => said.push(l) }
+    );
+    expect(r.vault).toBe("changed");
+    expect(said).toContain("Wrong one-time code");
   }, 60_000);
 
   it("a failed push to the account does not undo the reset; it says what to run", async () => {
