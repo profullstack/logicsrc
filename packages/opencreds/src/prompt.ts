@@ -43,13 +43,32 @@ export async function promptSecret(label: string): Promise<string> {
   return answer;
 }
 
-/** Ask twice and require agreement. A typo'd master password is an empty vault. */
-export async function promptNewSecret(label: string, confirmLabel = "Repeat: "): Promise<string> {
-  const first = await promptSecret(label);
-  if (first.length === 0) throw new Error("A password is required");
-  const second = await promptSecret(confirmLabel);
-  if (first !== second) throw new Error("The two entries did not match");
-  return first;
+export interface NewSecretIo {
+  ask: (label: string) => Promise<string>;
+  say: (line: string) => void;
+  /** Someone is there to answer again. A script is not asked twice. */
+  interactive: boolean;
+}
+
+/**
+ * Ask twice until both entries agree. A typo'd master password is an empty
+ * vault, but a typo must not end the command either: in `passwd --email` it
+ * would throw away a browser confirmation and a spent one-time code.
+ */
+export async function promptNewSecret(label: string, confirmLabel = "Repeat: ", io: Partial<NewSecretIo> = {}): Promise<string> {
+  const ask = io.ask ?? promptSecret;
+  const say = io.say ?? ((line: string) => void stderr.write(`${line}\n`));
+  const interactive = io.interactive ?? Boolean(stdin.isTTY);
+  for (;;) {
+    const first = await ask(label);
+    let problem = "A password is required";
+    if (first.length > 0) {
+      if ((await ask(confirmLabel)) === first) return first;
+      problem = "The two entries did not match";
+    }
+    if (!interactive) throw new Error(problem);
+    say(`${problem}. Try again (nothing shows while you type; Ctrl-C to stop).`);
+  }
 }
 
 export async function promptLine(label: string): Promise<string> {

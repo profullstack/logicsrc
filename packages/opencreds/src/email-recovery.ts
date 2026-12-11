@@ -368,6 +368,21 @@ export interface EmailRecoveryPrompts {
   sleep?(ms: number): Promise<void>;
 }
 
+/** The server allows five tries per emailed code; a mistyped one is asked for again instead of ending the recovery. */
+const CLAIM_TRIES = 5;
+async function claimWithRetry<T>(ask: () => Promise<string>, claim: (code: string) => Promise<T>, say: (line: string) => void): Promise<T> {
+  for (let left = CLAIM_TRIES - 1; ; left -= 1) {
+    const code = (await ask()).replace(/\s+/g, "");
+    try {
+      return await claim(code);
+    } catch (e) {
+      // An empty entry stops here: that is a closed stdin, or someone giving up.
+      if (!(e instanceof EmailRecoveryError) || e.code !== "wrong_code" || !code || left <= 0) throw e;
+      say(e.message);
+    }
+  }
+}
+
 /**
  * The vault's user key through email recovery, by whichever second proof the
  * account uses. Nothing on disk changes here.
@@ -406,8 +421,7 @@ export async function obtainUserKeyByEmail(opts: {
     say("Confirmed.");
     const started = await client.start();
     say(`A one-time code was emailed to ${started.email ?? "your account email"}. It expires in 15 minutes.`);
-    const code = (await prompts.oneTimeCode(started.email)).replace(/\s+/g, "");
-    const material = await client.claim(code, stepup.id);
+    const material = await claimWithRetry(() => prompts.oneTimeCode(started.email), (code) => client.claim(code, stepup.id), say);
     if (!material.userShare) {
       throw new EmailRecoveryError("The account did not release the recovery key. Run this again.", undefined, "stepup_required");
     }
@@ -425,8 +439,7 @@ export async function obtainUserKeyByEmail(opts: {
   try {
     const started = await client.start();
     say(`A one-time code was emailed to ${started.email ?? "your account email"}. It expires in 15 minutes.`);
-    const code = (await prompts.oneTimeCode(started.email)).replace(/\s+/g, "");
-    const material = await client.claim(code);
+    const material = await claimWithRetry(() => prompts.oneTimeCode(started.email), (code) => client.claim(code), say);
     return { userKey: await recoverUserKeyByEmail({ meta, material, userShare, envelopes: store.listEnvelopes() }), assisted: false };
   } finally {
     wipe(userShare);
