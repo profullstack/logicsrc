@@ -251,12 +251,12 @@ describe("X-Wing (ML-KEM-768) team -> ML-KEM-1024", () => {
   });
 
   it("the server refuses a step back to X-Wing, and pq1 grants offered with an ML-KEM-1024 key", async () => {
-    const { TeamClient, unwrapVaultKey, generatePqKeyPair, wrapVaultKey } = await import("@logicsrc/plugin-credential-sharing");
+    const { TeamClient, unwrapVaultKey, generatePqKeyPair, wrapVaultKey, PqDowngradeError, setPqPinStore, memoryPinStore } = await import("@logicsrc/plugin-credential-sharing");
     const carol = new TeamClient({ apiUrl: base, token: carolToken });
     const keys = identityOf(carolHome).keys;
     const prove = async () => {
       const challenge = await carol.identityChallenge();
-      return { challengeId: challenge.challengeId, answer: Buffer.from(await unwrapVaultKey(challenge.sealed, keys), "base64").toString("utf8") };
+      return { challengeId: challenge.challengeId, answer: Buffer.from(await unwrapVaultKey(challenge.sealed, keys, { enforcePqFloor: false }), "base64").toString("utf8") };
     };
     const { pqPublicKey: xwingPub } = await xwingKeyPair();
     await expect(carol.registerPqKey({ pqPublicKey: xwingPub, ...(await prove()), grants: [] })).rejects.toThrow(/already has a different post-quantum key/);
@@ -264,6 +264,9 @@ describe("X-Wing (ML-KEM-768) team -> ML-KEM-1024", () => {
     await expect(carol.registerPqKey({ pqPublicKey: other1024, ...(await prove()), grants: [] })).rejects.toThrow(/already has a different post-quantum key/);
     const { grants: mine } = await carol.myGrants();
     const dek = await unwrapVaultKey(mine[0]!.wrappedDek, keys);
+    // The client's own pin already refuses this downgrade; forget it to show the server refuses it too.
+    await expect(wrapVaultKey(dek, { publicKey: keys.publicKey, pqPublicKey: xwingPub })).rejects.toBeInstanceOf(PqDowngradeError);
+    setPqPinStore(memoryPinStore());
     const asPq1 = await wrapVaultKey(dek, { publicKey: keys.publicKey, pqPublicKey: xwingPub });
     await expect(carol.registerPqKey({ pqPublicKey: keys.pqPublicKey, ...(await prove()), grants: [{ vaultId: mine[0]!.vaultId, wrappedDek: asPq1 }] })).rejects.toThrow(/pq2\./);
     expect(await pqKeyOf("u_carol")).toBe(keys.pqPublicKey);

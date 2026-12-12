@@ -304,6 +304,19 @@ was the weaker link; ML-KEM-1024 closes that gap. Compatibility:
   the X-Wing seed is kept, `<x25519>.<ml-kem-1024>.<x-wing>`. Re-paste it in
   browsers and re-import it on other machines after the upgrade.
 
+**Downgrade pins (CLI 0.22.0).** Which wrap a grant gets follows the recipient
+key the server hands back, so the floor has to come from local policy, not
+from that answer. Once a machine has sealed a grant to an identity with
+ML-KEM-1024 it never seals to that X25519 identity with X-Wing or classical
+again, whatever the server offers next (pins only ratchet up; kept in
+`pq-pins.json` in the logicsrc config folder, and in `localStorage` in the web
+vault). The same floor is checked where a grant is **opened**: after
+`teams pq-upgrade` has re-sealed and re-opened every grant an identity holds as
+`pq2.`, that machine refuses any grant to it below `pq2.`.
+`LOGICSRC_PQ_MIN=mlkem1024` sets a fixed floor for both sealing and opening.
+Grants are still anonymous sealed boxes, so pins stop a weaker *wrap*; they do
+not authenticate who wrote a grant.
+
 **CNSA 2.0, stated honestly.** The KEM parameter set matches what CNSA 2.0
 specifies for key establishment. LogicSRC as a whole is **not** CNSA 2.0
 compliant and does not claim to be: values use XSalsa20-Poly1305 rather than

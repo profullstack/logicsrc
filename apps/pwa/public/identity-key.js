@@ -110,7 +110,33 @@
   }
 
   /** Seal a vault key to a recipient: hybrid when they have a post-quantum public key (pq2 for ML-KEM-1024, pq1 for a legacy X-Wing key). */
+  // Post-quantum pins (same rule as plugins/credential-sharing/src/pq-policy.ts):
+  // once this browser has sealed to an identity with ML-KEM-1024 it never seals
+  // to it with less, whatever key the server offers next. Pins only ratchet up.
+  var PIN_KEY = "logicsrc.pqPins";
+  function pins() {
+    try { return (typeof localStorage !== "undefined" && JSON.parse(localStorage.getItem(PIN_KEY) || "{}")) || {}; } catch (e) { return {}; }
+  }
+  function pinFloor(publicKeyB64) { var v = pins()[publicKeyB64]; return v === 1 || v === 2 ? v : 0; }
+  function raisePin(publicKeyB64, level) {
+    if (typeof localStorage === "undefined" || level <= pinFloor(publicKeyB64)) return;
+    var all = pins(); all[publicKeyB64] = level;
+    try { localStorage.setItem(PIN_KEY, JSON.stringify(all)); } catch (e) { /* storage full or blocked: the server rule still applies */ }
+  }
+
   function seal(na, dek, publicKeyB64, pqPublicKeyB64) {
+    var V = na.base64_variants.ORIGINAL;
+    var pqLen = pqPublicKeyB64 ? na.from_base64(pqPublicKeyB64, V).length : 0;
+    var level = pqLen === MLKEM_PUBLIC ? 2 : pqLen === na.crypto_kem_xwing_PUBLICKEYBYTES ? 1 : 0;
+    if (level < pinFloor(publicKeyB64)) {
+      throw new Error("Refusing to seal with a weaker post-quantum key than this browser has already used for this member (a downgrade). Ask them to run `logicsrc teams pq-upgrade`.");
+    }
+    var out = sealUnpinned(na, dek, publicKeyB64, pqPublicKeyB64);
+    raisePin(publicKeyB64, level);
+    return out;
+  }
+
+  function sealUnpinned(na, dek, publicKeyB64, pqPublicKeyB64) {
     var V = na.base64_variants.ORIGINAL;
     var identityPublic = na.from_base64(publicKeyB64, V);
     var inner = na.crypto_box_seal(dek, identityPublic);
