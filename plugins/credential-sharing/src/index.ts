@@ -122,6 +122,19 @@ export {
   type SealedValue
 } from "./crypto.js";
 export {
+  PqDowngradeError,
+  filePinStore,
+  memoryPinStore,
+  setPqPinStore,
+  pqPinStore,
+  pqFloorFromEnv,
+  sealFloor,
+  unwrapFloor,
+  raiseSelfPin,
+  type PqLevel,
+  type PqPinStore
+} from "./pq-policy.js";
+export {
   loadOrCreateIdentity,
   readIdentity,
   saveIdentity,

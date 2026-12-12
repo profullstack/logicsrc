@@ -80,6 +80,7 @@ type Sodium = {
   crypto_kem_xwing_dec(ciphertext: Uint8Array, privateKey: Uint8Array): Uint8Array;
 };
 
+import { PqDowngradeError, pqLevelName, pqPinStore, sealFloor, unwrapFloor, type PqLevel } from "./pq-policy.js";
 import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 
 let sodiumPromise: Promise<Sodium> | undefined;
@@ -303,33 +304,58 @@ export async function wrapVaultKey(dekB64: string, recipient: WrapRecipient): Pr
   const identityPublicB64 = typeof recipient === "string" ? recipient : recipient.publicKey;
   const pqPublicB64 = typeof recipient === "string" ? null : (recipient.pqPublicKey ?? null);
   const identityPublic = unb64(sodium, identityPublicB64);
+  const pqPublic = pqPublicB64 ? unb64(sodium, pqPublicB64) : null;
+  const kind = pqPublic ? kindOfPublic(pqPublic) : null;
+  if (pqPublic && !kind) throw new Error("The recipient's post-quantum public key is malformed; refusing to seal to it.");
+  // The floor is local policy (LOGICSRC_PQ_MIN, or a pin from an earlier seal to
+  // this identity), never the key just offered: see pq-policy.ts.
+  const level: PqLevel = kind === "mlkem1024" ? 2 : kind === "xwing" ? 1 : 0;
+  const floor = sealFloor(identityPublicB64);
+  if (level < floor) {
+    throw new PqDowngradeError(
+      `Refusing to seal a vault grant with ${pqLevelName(level)}: this identity (${identityPublicB64.slice(0, 12)}...) is pinned at ${pqLevelName(floor)} on this machine. ` +
+        "The key the server offered is weaker than one already seen for it, which is a downgrade. If the member really re-made their identity without a post-quantum key, have them run `logicsrc teams pq-upgrade`; " +
+        "to forget the pin on purpose, delete its entry from pq-pins.json in the logicsrc config folder."
+    );
+  }
   const inner = sodium.crypto_box_seal(unb64(sodium, dekB64), identityPublic);
-  if (!pqPublicB64) return b64(sodium, inner);
+  if (!pqPublic) return b64(sodium, inner);
 
-  const pqPublic = unb64(sodium, pqPublicB64);
-  const kind = kindOfPublic(pqPublic);
   const nonce = sodium.randombytes_buf(sodium.crypto_secretbox_NONCEBYTES);
+  let wrapped: string;
   if (kind === "mlkem1024") {
     const { cipherText, sharedSecret } = ml_kem1024.encapsulate(pqPublic);
     const outer = sodium.crypto_secretbox_easy(inner, nonce, pqWrapKey(sodium, PQ_WRAP_CONTEXT, sharedSecret, cipherText, pqPublic, identityPublic));
-    return PQ_WRAP_PREFIX + b64(sodium, concat(cipherText, nonce, outer));
-  }
-  if (kind === "xwing") {
+    wrapped = PQ_WRAP_PREFIX + b64(sodium, concat(cipherText, nonce, outer));
+  } else {
     const { ciphertext, sharedSecret } = sodium.crypto_kem_xwing_enc(pqPublic);
     const outer = sodium.crypto_secretbox_easy(inner, nonce, pqWrapKey(sodium, PQ_WRAP_CONTEXT_LEGACY, sharedSecret, ciphertext, pqPublic, identityPublic));
-    return PQ_WRAP_PREFIX_LEGACY + b64(sodium, concat(ciphertext, nonce, outer));
+    wrapped = PQ_WRAP_PREFIX_LEGACY + b64(sodium, concat(ciphertext, nonce, outer));
   }
-  throw new Error("The recipient's post-quantum public key is malformed; refusing to seal to it.");
+  pqPinStore().raise(identityPublicB64, level);
+  return wrapped;
 }
 
-/** Open a wrapped vault DEK with the member's own keypair (any wrap format). */
-export async function unwrapVaultKey(wrappedB64: string, identity: IdentityKeyPair): Promise<string> {
+/**
+ * Open a wrapped vault DEK with the member's own keypair (any wrap format at or
+ * above the local post-quantum floor). `enforcePqFloor: false` is only for the
+ * server's identity challenge, which is a plain sealed box by design.
+ */
+export async function unwrapVaultKey(wrappedB64: string, identity: IdentityKeyPair, options: { enforcePqFloor?: boolean } = {}): Promise<string> {
   const sodium = await loadSodium();
   const identityPublic = unb64(sodium, identity.publicKey);
   const identitySecret = unb64(sodium, identity.secretKey);
   const nonceLen = sodium.crypto_secretbox_NONCEBYTES;
   let inner: Uint8Array;
   const version = pqWrapVersion(wrappedB64);
+  const floor = options.enforcePqFloor === false ? 0 : unwrapFloor(identity.publicKey);
+  if (version < floor) {
+    throw new PqDowngradeError(
+      `Refusing to open a vault grant sealed with ${pqLevelName(version)}: this identity's grants are pinned at ${pqLevelName(floor)} on this machine. ` +
+        "Either the member who granted it runs an old logicsrc (ask them to update and re-grant), or the grant was downgraded. " +
+        "To accept it on purpose, delete the \"self:\" entry for this identity from pq-pins.json in the logicsrc config folder."
+    );
+  }
   if (version === 2) {
     const seed = identity.pqSecretKey && pqSecretKeyKind(identity.pqSecretKey) === "mlkem1024" ? unb64(sodium, identity.pqSecretKey) : null;
     if (!seed) throw new PqKeyMissingError();

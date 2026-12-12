@@ -27,6 +27,7 @@ import {
   saveIdentity,
   unwrapVaultKey,
   wrapVaultKey,
+  raiseSelfPin,
   type IdentityKeyPair,
   type RemoteVault,
   type TeamClient
@@ -250,7 +251,7 @@ export async function runPqUpgrade(
       resealed.push({ vaultId: g.vaultId, wrappedDek });
     }
     const challenge = await client.identityChallenge();
-    const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, keys));
+    const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, keys, { enforcePqFloor: false }));
     try {
       const result = await client.registerPqKey({ pqPublicKey: keys.pqPublicKey!, challengeId: challenge.challengeId, answer, grants: resealed });
       if (result.pqPublicKey !== keys.pqPublicKey) {
@@ -273,6 +274,9 @@ export async function runPqUpgrade(
     const { pqResealPending: _done, ...rest } = stored;
     saveIdentity({ ...rest, keys, pqRegistered: true });
   }
+  // Every grant this identity holds is now pq2 and opened again above: from here
+  // on this machine refuses any grant to it below pq2 (pq-policy.ts).
+  if (after.grants > 0 && after.mlkem1024 === after.grants) raiseSelfPin(keys.publicKey, 2);
   return { email: me.user.email, regranted, upgraded, after };
 }
 
@@ -360,7 +364,7 @@ export async function teamsRotateIdentityAction(options: { format: OutputFormat 
       resealed.push({ vaultId: g.vaultId, wrappedDek: await wrapVaultKey(dek, pqReady ? next : next.publicKey) });
     }
     const challenge = await client.identityChallenge();
-    const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, identity.keys));
+    const answer = b64ToUtf8(await unwrapVaultKey(challenge.sealed, identity.keys, { enforcePqFloor: false }));
     try {
       result = await client.rotateIdentity({ publicKey: next.publicKey, ...(pqReady ? { pqPublicKey: next.pqPublicKey } : {}), challengeId: challenge.challengeId, answer, grants: resealed });
     } catch (error) {

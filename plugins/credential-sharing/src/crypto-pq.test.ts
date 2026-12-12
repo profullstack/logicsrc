@@ -29,6 +29,7 @@ import {
   type IdentityKeyPair
 } from "./crypto.js";
 import { planVaultRekey } from "./rekey.js";
+import { memoryPinStore, setPqPinStore } from "./pq-policy.js";
 import { encryptValue } from "./crypto.js";
 import { fingerprintValue } from "./fingerprint.js";
 
@@ -249,6 +250,8 @@ describe("the browser copy (apps/pwa/public/identity-key.js) is the same scheme"
     const dek = await generateVaultKey();
     const parsed = ID.split(na, ID.parse(portable(id)));
     expect(b64(ID.openGrant(na, await wrapVaultKey(dek, id), parsed))).toBe(dek);
+    // A classical grant to the same identity is below its pin now; forget the pin for this format check.
+    setPqPinStore(memoryPinStore());
     expect(b64(ID.openGrant(na, await wrapVaultKey(dek, id.publicKey), parsed))).toBe(dek);
   });
 

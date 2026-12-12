@@ -239,7 +239,7 @@ describe("upgrading an existing team to post-quantum grants", () => {
     const ann = new TeamClient({ apiUrl: base, token: annToken });
     const keys = identityOf(annHome).keys;
     const challenge = await ann.identityChallenge();
-    const answer = Buffer.from(await unwrapVaultKey(challenge.sealed, keys), "base64").toString("utf8");
+    const answer = Buffer.from(await unwrapVaultKey(challenge.sealed, keys, { enforcePqFloor: false }), "base64").toString("utf8");
     const { pqPublicKey } = await generatePqKeyPair();
     await expect(ann.registerPqKey({ pqPublicKey, challengeId: challenge.challengeId, answer, grants: [] })).rejects.toThrow(/already has a different post-quantum key/);
     expect(await pqKeyOf("u_ann")).toBe(keys.pqPublicKey);

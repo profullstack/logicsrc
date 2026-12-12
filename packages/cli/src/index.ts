@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateAccountPolicy, scoreAccountActionRisk } from "@logicsrc/account-core";
 import { Command } from "commander";
-import { createCredentialEngine, envApiKey, envIdentityKey, listCredentialProviders, logicsrcHome, readActiveKeyIdentity, type CredentialEndpoint } from "@logicsrc/plugin-credential-sharing";
+import { createCredentialEngine, envApiKey, envIdentityKey, filePinStore, listCredentialProviders, logicsrcHome, readActiveKeyIdentity, setPqPinStore, type CredentialEndpoint } from "@logicsrc/plugin-credential-sharing";
 import { listEmailAccountProviders } from "@logicsrc/plugin-email-accounts";
 import { discoverFeeds, listFeedProviders, probeSite, renderDiscoveryOutput, validateFeed, type FeedKind, type FeedOutputFormat } from "@logicsrc/plugin-feed-discovery";
 import { listSocialAccountProviders } from "@logicsrc/plugin-social-accounts";
@@ -1504,6 +1504,9 @@ registerPasswdCommand(program);
 // key's own public key) before any command that talks to the credentials app.
 const API_KEY_COMMANDS = new Set(["teams", "secrets", "credentials", "whoami", "keys"]);
 program.hook("preAction", async (_root, actionCommand) => {
+  // Post-quantum pins live on this machine, never taken from the server: once an
+  // identity has had an ML-KEM-1024 grant here, nothing weaker is sealed to it.
+  setPqPinStore(filePinStore(join(logicsrcHome(), "pq-pins.json")));
   let top: Command = actionCommand;
   while (top.parent && top.parent !== program) top = top.parent;
   if (API_KEY_COMMANDS.has(top.name())) await prepareApiKeyAuth();
