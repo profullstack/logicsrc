@@ -1,0 +1,6 @@
+{
+  "logicsrc": {
+    "type": "http",
+    "url": "https://app.logicsrc.com/api/plugin/mcp"
+  }
+}

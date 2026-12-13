@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "logicsrc": {
+      "type": "streamable-http",
+      "url": "https://app.logicsrc.com/api/plugin/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://app.logicsrc.com/oauth/authorize",
+            "tokenUrl": "https://app.logicsrc.com/api/oauth/token",
+            "registrationUrl": "https://app.logicsrc.com/api/oauth/register",
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
+    }
+  }
+}
