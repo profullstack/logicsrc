@@ -1,4 +1,8 @@
 // LogicSRC credentials — Express PWA entrypoint (auth + team credential sharing).
+import { pluginRouter } from "./routes/plugin.mjs";
+import { get, run, all } from "./db.mjs";
+import { requireAuth, csrfInput } from "./lib/session.mjs";
+import { esc } from "./lib/html.mjs";
 import express from "express";
 import cookieParser from "cookie-parser";
 import path from "node:path";
@@ -91,6 +95,7 @@ app.use(publicKeysRouter);
 
 app.use(sessionMiddleware);
 app.use(csrfGuard);
+app.use(pluginRouter({ get, run, all, requireAuth, csrfInput, esc }));
 
 // routes
 app.use(authRouter);      // GET / (+ /auth/login|register|logout)
@@ -129,3 +134,4 @@ async function main() {
 main().catch((e) => { console.error("boot failed:", e); process.exit(1); });
 
 export { app };
+
