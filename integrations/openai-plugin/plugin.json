@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "logicsrc",
+  "version": "0.1.0",
+  "description": "Check active LogicSRC team memberships. Read-only access to team slugs and count.",
+  "author": {
+    "name": "Profullstack, Inc.",
+    "url": "https://profullstack.com"
+  },
+  "homepage": "https://logicsrc.com",
+  "repository": "https://github.com/profullstack/logicsrc",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "LogicSRC",
+        "shortDescription": "View your LogicSRC teams",
+        "longDescription": "Check active LogicSRC team memberships. Read-only access to team slugs and count."
+      }
+    }
+  }
+}
