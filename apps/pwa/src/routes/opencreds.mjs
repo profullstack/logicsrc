@@ -31,6 +31,7 @@ function api(handler) {
       user = found.user;
     }
     try {
+      res.set("Cache-Control", "no-store");
       await handler(req, res, user);
     } catch (e) {
       console.error("opencreds:", e);

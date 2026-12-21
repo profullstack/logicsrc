@@ -31,17 +31,32 @@ node -p 'require(require("os").homedir()+"/.config/logicsrc/identity.json").keys
   </div>
 </details>`;
 
+/** Personal OpenCreds is password-protected, not an identity-key vault. */
+export function personalVaultCard() {
+  return `<section class="card" id="personal-vault" style="margin-bottom:22px">
+    <div class="card-head"><span class="h">Personal Vault</span></div>
+    <div class="card-body">
+      <form autocomplete="off"><label class="field"><span>Master password</span>
+        <input type="password" data-personal-password autocomplete="current-password" required></label>
+        <button class="btn acid" type="submit">Unlock with password</button></form>
+      <div data-personal-results hidden><label class="field"><span>Search personal credentials</span>
+        <input type="search" data-personal-search placeholder="Name or username" autocomplete="off"></label>
+        <div data-personal-rows></div><button class="btn danger" type="button" data-personal-lock>Lock and clear</button></div>
+      <p data-personal-status aria-live="polite" class="dim"></p>
+    </div></section>`;
+}
+
 /** Dashboard control for opening every vault granted to the signed-in person. */
 export function bulkUnlockCard() {
   return `<section class="card" id="vault-bulk" style="margin-bottom:22px">
-    <div class="card-head"><span class="h">Unlock all vaults</span><span class="pill">one key · all teams</span></div>
+    <div class="card-head"><span class="h">Team Vaults</span><span class="pill">existing identity key</span></div>
     <div class="card-body">
       <p class="dim" style="margin-top:0;font-size:.88rem">Unlock every team vault granted to your account in one go. Your identity key and decrypted values stay in this browser tab; nothing is saved on this device or sent to the server.</p>
       <div class="notice warn" style="margin-bottom:12px">This loads all accessible secrets into this tab's memory. Values stay masked until you reveal them.</div>
       <form data-role="bulk-unlock" autocomplete="off">
         <label class="field"><span>Your identity secret key or identity.json</span>
           <input type="password" name="key" placeholder="paste once to open all granted vaults" spellcheck="false" autocomplete="off" required></label>
-        <button class="btn acid" style="font-size:1rem;padding:12px 22px">Unlock all vaults</button>
+        <button class="btn acid" style="font-size:1rem;padding:12px 22px">Unlock all vaults (team)</button>
       </form>
       <div data-role="bulk-running" hidden>
         <p data-role="bulk-progress" class="mono dim" aria-live="polite"></p>
