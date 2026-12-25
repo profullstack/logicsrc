@@ -1,0 +1,12 @@
+{
+  "team": "acme",
+  "vault": { "project": "machines", "env": "prod" },
+  "boxes": [
+    { "name": "laptop", "user": "sam", "key": "LAPTOP", "root": "boxsudo", "kind": "k", "ssh": "laptop", "kde_wallet": true },
+    { "name": "mac", "user": "sam", "key": "MAC", "root": "mac", "kind": "k", "ssh": "mac" },
+    { "name": "web1", "user": "deploy", "key": "WEB1", "root": "sudon", "kind": "s", "ssh": "web1" },
+    { "name": "web2", "user": "deploy", "key": "WEB2", "root": "root", "kind": "s", "ssh": "-p 2222 root@web2.example.com" }
+  ],
+  "newkey": { "github_owners": ["acme"], "do_not_restart": [] },
+  "kids_kit": [["Machines", "machines", "prod", "_PASSWORD$", false]]
+}

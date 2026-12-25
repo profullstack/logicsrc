@@ -1,0 +1,25 @@
+#!/bin/bash
+# logicsrc coinpay-passwd [--no-save]: set a CoinPay login password through CoinPay's own reset route, which signs out every old session, prove it with
+# a real login, then save it in the logicsrc vaults the scripts read. New password on stdin (line 1); the login is in $COINPAY_LOGIN, given by
+# the person running it. Runs on the machine with CoinPay's database.
+set -u; umask 077; export PATH="$(dirname "$(readlink -f "$0")"):$PATH"; DB=$(logicsrc-boxes --get coinpay.db_container) || exit 1; TEAM=$(logicsrc-boxes --get team); E=${COINPAY_LOGIN:-}; IFS= read -r p; [ -n "$p" ] || { echo "no password given"; exit 1; }
+[[ $E =~ ^[A-Za-z0-9._+@-]+$ ]] || { echo "no CoinPay login given"; exit 1; }
+d=$(mktemp -d ~/.boxpw.XXXXXX); trap 'find "$d" -type f -exec shred -u {} \; ; rmdir "$d"' EXIT
+U=$(logicsrc-boxes --get coinpay.url)/api/auth; t=$(openssl rand -hex 32); h=$(printf %s "$t" | sha256sum | cut -d' ' -f1)
+n=$(docker exec -i "$DB" psql -U postgres -qtA <<<"with u as (update merchants set reset_token='$h', reset_token_expires=now()+interval '5 minutes' where email=lower('$E') returning 1) select count(*) from u")
+[ "$n" = 1 ] || { echo "CoinPay account not found; nothing changed"; exit 1; }
+js() { python3 -c 'import json,sys; print(json.dumps(dict(zip(sys.argv[1:], sys.stdin.read().split("\n")))))' "$@"; }
+if [[ ${#p} -ge 8 && $p =~ [A-Z] && $p =~ [a-z] && $p =~ [0-9] ]]; then
+  printf '%s\n%s\n' "$t" "$p" | js token password > "$d/r"; R=$(curl -sS -m 30 -H 'content-type: application/json' --data-binary @"$d/r" $U/reset-password)
+  grep -q '"success":true' <<<"$R" || { echo "CoinPay refused it, still the old password: $(head -c 200 <<<"$R")"; exit 1; }
+else # CoinPay's page may still have password rules; the owner's own choice is stored directly, hashed the same way
+  b=$(perl -e 'use MIME::Base64; my $p=<STDIN>; chomp $p; open my $f,"<","/dev/urandom"; read $f,my $r,16; my $s=encode_base64($r,""); $s=~tr{A-Za-z0-9+/=}{./A-Za-z0-9}d; print crypt($p,"\$2b\$12\$".substr($s,0,21)."u")' <<<"$p") && [ ${#b} = 60 ] || { echo "could not hash it; nothing changed"; exit 1; }
+  n=$(docker exec -i "$DB" psql -U postgres -qtA <<<"with u as (update merchants set password_hash='$b', reset_token=null, reset_token_expires=null, sessions_valid_after=now() where email=lower('$E') returning 1) select count(*) from u")
+  [ "$n" = 1 ] || { echo "CoinPay did not take it, still the old password"; exit 1; }
+fi
+printf '%s\n%s\n' "$E" "$p" | js email password > "$d/l"; R=$(curl -sS -m 30 -H 'content-type: application/json' --data-binary @"$d/l" $U/login)
+grep -q '"success":true' <<<"$R" || { echo "changed, but a test login failed"; exit 1; }
+[ "${1:-}" = --no-save ] && { echo "changed (login tested)"; exit 0; }
+logicsrc-boxes --get coinpay.save | python3 -c 'import json,sys; [print(p,e,*k) for p,e,k in json.load(sys.stdin)]' > "$d/s"; ok=1
+while read -r pr en ks; do for k in $ks; do printf '%s=%s\n' "$k" "$p"; done > "$d/v"; logicsrc teams push "$TEAM" "$pr" "$en" --env "$d/v" >/dev/null 2>&1 </dev/null || ok=0; done < "$d/s"
+[ $ok = 1 ] && echo "changed (login tested, old sessions signed out, saved in logicsrc)" || { echo "changed and login tested, but NOT saved in logicsrc"; exit 1; }

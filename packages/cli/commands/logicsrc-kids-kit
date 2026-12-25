@@ -1,0 +1,164 @@
+#!/usr/bin/env bun
+/* logicsrc kids-kit: ONE passphrase opens everything, for someone who is not technical.
+ *
+ *   logicsrc kids-kit          make (or remake) the kit: asks a few questions, reads the vaults, writes ~/kids-kit.html
+ *   logicsrc kids-kit send     put the kit in deadman.switch, so it reaches your kids only if you stop checking in
+ *   logicsrc kids-kit demo     a sample with made-up secrets, to look at (~/kids-kit-demo.html)
+ *
+ * The kit is one web page. It opens in any browser, without internet, and is encrypted (PBKDF2-SHA256 600k + AES-256-GCM).
+ * Remake it after every password change: it is a copy. Run it yourself in a terminal; the passphrase is never stored. */
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+const H = homedir(), OUT = join(H, 'kids-kit.html'), PAGE = join(import.meta.dir, 'kids-kit.html'), KEY = join(H, '.config/deadman/key'), CFG = process.env.LOGICSRC_FLEET ?? join(H, '.config/logicsrc/fleet.json')
+const BASE = process.env.DEADMAN_URL ?? 'https://deadman.switch.pit.world'
+process.umask(0o077)
+type Section = { name: string; about?: string; items: [string, string][] }
+type Kit = { title: string; made: string; letter: string; rules: string[]; steps: string[]; sections: Section[]; answers: Record<string, string> }
+const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64'), un = (t: string) => new Uint8Array(Buffer.from(t, 'base64'))
+export const norm = (p: string) => p.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')
+async function keyFor(p: string, salt: Uint8Array, iter: number) {
+  const b = await crypto.subtle.importKey('raw', new TextEncoder().encode(p), 'PBKDF2', false, ['deriveKey'])
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, b, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+}
+async function seal(value: unknown, pass: string) { // the deadman.switch format
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), iter = 600_000
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await keyFor(norm(pass), salt, iter), new TextEncoder().encode(JSON.stringify(value))))
+  return { v: 1, alg: 'AES-256-GCM', kdf: 'PBKDF2-SHA256', iter, salt: b64(salt), iv: b64(iv), ct: b64(ct) }
+}
+async function unsealFile(file: string, pass: string): Promise<Kit> {
+  const s = JSON.parse(readFileSync(file, 'utf8').match(/const SEALED=(\{.*?\});/)![1])
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: un(s.iv) }, await keyFor(norm(pass), un(s.salt), s.iter), un(s.ct))))
+}
+async function save(kit: Kit, pass: string, file: string) {
+  const sealed = JSON.stringify(await seal(kit, pass))
+  writeFileSync(file + '.new', readFileSync(PAGE, 'utf8').replace('/*SEALED*/null', () => sealed), { mode: 0o600 })
+  const back = await unsealFile(file + '.new', pass) // prove it opens before it replaces the old one
+  if (JSON.stringify(back) !== JSON.stringify(kit)) throw new Error('the new kit did not open again; the old one is untouched')
+  renameSync(file + '.new', file)
+}
+function ask(q: string, hidden = false): Promise<string> {
+  process.stderr.write(q)
+  return new Promise((done) => {
+    let v = ''; const i = process.stdin; i.setRawMode(true); i.resume()
+    const on = (b: Buffer) => { for (const c of b.toString('utf8')) {
+      if (c === '\r' || c === '\n') { i.setRawMode(false); i.pause(); i.off('data', on); process.stderr.write('\n'); return done(v.trim()) }
+      if (c === '\u0003') { i.setRawMode(false); process.exit(130) }
+      if (c === '\u007f') { if (v) { v = v.slice(0, -1); if (!hidden) process.stderr.write('\b \b') } } else { v += c; if (!hidden) process.stderr.write(c) } } }
+    i.on('data', on)
+  })
+}
+const RULES = [
+  'Never type these words or passwords into a website, chat or email that someone sent you. Never read them to anyone on the phone. Real companies never ask.',
+  'Anyone who sees a list of 12 or 24 wallet words can take that money, and nobody can get it back.',
+  'You do not have to do it all today. If something is confusing, stop and call the person in "People who can help".']
+const STEPS = [
+  'Copy this file to two USB sticks and put them in two safe places. Do not email it.',
+  'Call the person in "People who can help". Let them sit next to you. Do not send them this page.',
+  'Phone and email first. Unlock the phone, and keep the phone plan paid: many logins send a code to it.',
+  'Banks: call each bank in "Banks and papers". They tell you which papers they need. You do not need a password for that.',
+  'Crypto money: see "Wallets". Buy a new hardware wallet from its maker (for example Ledger or Trezor), or ask the helper. Choose "Restore from recovery phrase", type the words, then send the money to a new wallet that only you control.',
+  'CoinPay (business payments): sign in at coinpayportal.com with the login in "CoinPay".',
+  'All other passwords: search on this page. For anything not here, sign in to Bitwarden with the login in "Your master keys".',
+  'The company computers and websites: give the helper "Machines" and "Your master keys". The logicsrc recovery key there opens every other company secret.']
+const QUESTIONS: [string, string, string, boolean][] = [ // key, section, question, hidden
+  ['letter', '', 'A few words to your kids (Enter for none)', false],
+  ['Helper 1 (name, phone)', 'People who can help', 'A person you trust who knows computers: name and phone', false],
+  ['Helper 2 or lawyer (name, phone)', 'People who can help', 'Second person or lawyer: name and phone', false],
+  ['Phone PIN', 'Phone and email', 'Your phone PIN', true],
+  ['Email login and password', 'Phone and email', 'Main email: address and password', true],
+  ['Bitwarden login', 'Your master keys', 'Bitwarden email', false],
+  ['Bitwarden master password', 'Your master keys', 'Bitwarden master password', true],
+  ['logicsrc recovery key', 'Your master keys', 'logicsrc vault RECOVERY KEY (shown by logicsrc passwd --email)', true],
+  ['Banks (names, last 4 digits)', 'Banks and papers', 'Your banks: names, last 4 digits', false],
+  ['Will, insurance, papers: where', 'Banks and papers', 'Where are the will, insurance and other papers', false],
+  ['Hardware wallets: where, PIN', 'Wallets', 'Hardware wallets: where they are, and the PIN', true],
+  ['Other wallet words (which wallet: words)', 'Wallets', 'Wallet words that are not in logicsrc, for example your own CoinPay wallet', true],
+  ['Anything else', 'Anything else', 'Anything else they should know', false]]
+const cfg = () => JSON.parse(readFileSync(CFG, 'utf8')) as { team: string; kids_kit: [string, string, string, string, boolean][] } // section, project, env, key pattern, signing keys
+const ABOUT: Record<string, string> = {
+  Wallets: 'Each list of words IS the money. The name says which coin. See step 5.', Exchanges: 'These are program keys. To take money out, sign in on the website of the exchange; the login is in Bitwarden.',
+  Machines: 'Company computers. For the helper.', 'All saved passwords': 'Everything from the personal vault.' }
+const ORDER = ['People who can help', 'Phone and email', 'Banks and papers', 'Wallets', 'CoinPay', 'Exchanges', 'Your master keys', 'All saved passwords', 'Machines', 'Anything else']
+const parseEnv = (t: string) => t.split('\n').flatMap((l): [string, string][] => { const m = l.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/); return m ? [[m[1], m[2].replace(/^(["'])(.*)\1$/, '$2')]] : [] })
+function csv(t: string): string[][] { const rows: string[][] = [[]]; let c = '', q = false
+  for (let i = 0; i < t.length; i++) { const x = t[i]
+    if (q) { if (x === '"') { if (t[i + 1] === '"') { c += '"'; i++ } else q = false } else c += x }
+    else if (x === '"') q = true; else if (x === ',') { rows.at(-1)!.push(c); c = '' } else if (x === '\n') { rows.at(-1)!.push(c.replace(/\r$/, '')); c = ''; rows.push([]) } else c += x }
+  if (c || rows.at(-1)!.length) rows.at(-1)!.push(c); return rows.filter((r) => r.length > 1) }
+const run = (cmd: string[]) => Bun.spawnSync(cmd, { stdin: 'inherit', stdout: 'ignore', stderr: 'inherit' }).exitCode === 0
+
+async function make() {
+  if (!process.stdin.isTTY) throw new Error('run this yourself, in a terminal')
+  let old: Record<string, string> = {}, pass = ''
+  if (existsSync(OUT)) {
+    pass = await ask('The passphrase of the kit you already have (Enter to choose a new one): ', true)
+    if (pass) old = (await unsealFile(OUT, pass).catch(() => { throw new Error('that does not open the kit you have; nothing changed') })).answers
+  }
+  if (!pass) {
+    const words = readFileSync(join(import.meta.dir, 'words.txt'), 'utf8').trim().split('\n'), r = crypto.getRandomValues(new Uint32Array(5))
+    process.stderr.write(`\nThis passphrase opens EVERYTHING. Your kids need it; do not use it anywhere else, and not the password you type every day.\nA good one: ${[...r].map((n) => words[n % words.length]).join(' ')}\n`)
+    pass = await ask('Passphrase for your kids (at least 4 words): ')
+    if (norm(pass).split(' ').length < 4 || norm(pass).length < 16) throw new Error('too short: use at least 4 words; nothing was made')
+    if (norm(await ask('Same again: ')) !== norm(pass)) throw new Error('the two are different; nothing was made')
+  }
+  const sec: Record<string, [string, string][]> = {}, add = (s: string, k: string, v: string) => { if (v) (sec[s] ??= []).push([k, v]) }, answers: Record<string, string> = {}, missed: string[] = []
+  process.stderr.write('\nA few questions. Enter skips one (or keeps your last answer). It is all encrypted.\n')
+  for (const [k, s, q, hide] of QUESTIONS) { const a = (await ask(`${q}${old[k] ? ' [saved, Enter keeps it]' : ''}: `, hide)) || old[k] || ''; answers[k] = a; if (s) add(s, k, a) }
+  process.stderr.write('\nReading the vaults. It may ask you to confirm wallet keys, and for your logicsrc password.\n')
+  const tmp = mkdtempSync(existsSync('/dev/shm') ? '/dev/shm/kids-kit.' : join(H, '.kids-kit.')) // memory, not disk
+  try {
+    const { team, kids_kit } = cfg()
+    for (const [s, p, e, pattern, sign] of kids_kit) {
+      const re = new RegExp(pattern)
+      const f = join(tmp, `${p}-${e}`)
+      if (!run(['logicsrc', 'teams', 'pull', team, p, e, '--env', f, ...(sign ? ['--include-signing-keys'] : [])]) || !existsSync(f)) { missed.push(`${p}--${e}`); continue }
+      const got = parseEnv(readFileSync(f, 'utf8')).filter(([k]) => re.test(k) && !k.startsWith('__'))
+      if (!got.length || (sign && !got.some(([k]) => /MNEMONIC|PRIVATE_KEY/.test(k)))) missed.push(`${p}--${e}`)
+      for (const [k, v] of got) add(s, `${k.replace(/_/g, ' ').toLowerCase()} (${p})`, v)
+    }
+    const f = join(tmp, 'mine.csv')
+    if (run(['logicsrc', 'vault', 'export', '--format', 'csv', '--out', f, '--yes']) && existsSync(f)) {
+      const [head, ...rows] = csv(readFileSync(f, 'utf8')), at = Math.max(0, head.findIndex((h) => /^(name|title)$/i.test(h)))
+      for (const r of rows) { const v = head.map((h, i) => (r[i] && i !== at && !/(^id$|created|updated|modified|uuid)/i.test(h) ? `${h}: ${r[i]}` : '')).filter(Boolean).join('\n'); add('All saved passwords', r[at] || 'no name', v) }
+    } else missed.push('your personal vault (logicsrc)')
+  } finally { Bun.spawnSync(['find', tmp, '-type', 'f', '-exec', 'shred', '-u', '{}', ';']); Bun.spawnSync(['rmdir', tmp]) }
+  const kit: Kit = { title: 'Everything you need', made: new Date().toISOString().slice(0, 10), letter: answers.letter ?? '', rules: RULES, steps: STEPS, answers,
+    sections: ORDER.map((name) => ({ name, about: ABOUT[name], items: sec[name] ?? [] })) }
+  await save(kit, pass, OUT)
+  process.stderr.write(`\nDone: ${OUT}\n${kit.sections.map((s) => `  ${String(s.items.length).padStart(4)}  ${s.name}`).join('\n')}\n`)
+  const blank = QUESTIONS.filter(([k]) => !answers[k] && k !== 'letter').map(([k]) => k)
+  if (missed.length) process.stderr.write(`\nNOT in the kit, could not be read: ${missed.join(', ')}\n`)
+  if (blank.length) process.stderr.write(`Left empty: ${blank.join('; ')}\n`)
+  process.stderr.write('\nNext: open the file in a browser and try the passphrase. Then: logicsrc kids-kit send\n')
+}
+
+async function send() {
+  if (!process.stdin.isTTY && !process.env.KIDS_KIT_TEST) throw new Error('run this yourself, in a terminal')
+  if (!existsSync(OUT)) throw new Error('make the kit first: logicsrc kids-kit')
+  let key = existsSync(KEY) ? readFileSync(KEY, 'utf8').trim() : ''
+  if (!key) { key = await ask(`Your deadman.switch key (starts with ds_, make one at ${BASE}/me): `, true); if (!key.startsWith('ds_')) throw new Error('that is not a deadman.switch key'); mkdirSync(join(H, '.config/deadman'), { recursive: true, mode: 0o700 }); writeFileSync(KEY, key + '\n', { mode: 0o600 }) }
+  const call = async (m: string, p: string, body?: unknown) => { const r = await fetch(BASE + p, { method: m, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); const j: any = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`deadman.switch: ${j.error ?? r.status}`); return j }
+  const pass = process.env.KIDS_KIT_TEST ? process.env.KIDS_KIT_TEST : await ask('The kids\' passphrase: ', true)
+  await unsealFile(OUT, pass).catch(() => { throw new Error('that does not open the kit') })
+  const all = (await call('GET', '/api/v1/switches')).switches as any[], name = 'The Kingdom'
+  let s = all.find((x) => x.name === name && x.state !== 'fired') ?? await call('POST', '/api/v1/switches', { name, interval_days: 30, grace_days: 7 })
+  const to = (process.env.KIDS_KIT_TO ?? await ask(`Your kids' email addresses, with commas${s.recipients?.length ? ` (${s.recipients.length} already there, Enter keeps)` : ''}: `)).split(/[,\s]+/).filter(Boolean)
+  for (const email of to) if (!s.recipients?.some((r: any) => r.email === email.toLowerCase())) await call('POST', `/api/v1/switches/${encodeURIComponent(s.id)}/recipients`, { email, name: '' })
+  s = await call('GET', `/api/v1/switches/${encodeURIComponent(s.id)}`)
+  if (!s.recipients?.length) throw new Error('nobody would get it: add at least one email address')
+  const note = 'Everything is in the file "open-me.html".\n\n1. Save the file to your computer.\n2. Double-click it. It opens in your web browser.\n3. Type the same passphrase again.\n\nIt then tells you what to do, step by step.'
+  const bundle = await seal({ note, files: [{ name: 'open-me.html', type: 'text/html', data: readFileSync(OUT).toString('base64') }] }, pass)
+  await call('PUT', `/api/v1/switches/${encodeURIComponent(s.id)}/bundle`, { bundle, hint: 'The words you were given, all lowercase, one space between them.' })
+  process.stderr.write(`Done. ${s.recipients.length} ${s.recipients.length === 1 ? 'person gets' : 'people get'} the kit if you miss a check-in: every ${s.interval_days} days, then ${s.grace_days} days of reminders.\n`)
+}
+
+const cmd = process.argv[2]
+try {
+  if (!cmd) await make(); else if (cmd === 'send') await send()
+  else if (cmd === 'demo') { const f = process.argv[3] ?? join(H, 'kids-kit-demo.html')
+    await save({ title: 'Everything you need', made: new Date().toISOString().slice(0, 10), letter: 'I love you. This page has everything. Go slowly.', rules: RULES, steps: STEPS, answers: {}, sections: [
+      { name: 'People who can help', items: [['Helper 1', 'Sam Example, 555-0100']] }, { name: 'Wallets', about: ABOUT.Wallets, items: [['bitcoin (sample)', 'these are not real words just a sample for looking at the page']] }, { name: 'Your master keys', items: [['Bitwarden master password', 'sample-only <b>&"']] }] }, 'four sample words here', f)
+    console.log(`${f}\npassphrase: four sample words here`) }
+  else { console.log(readFileSync(Bun.main, 'utf8').split('*/')[0].replace(/^.*\n\/\*|^ \* ?/gm, '')); process.exit(cmd === '-h' || cmd === '--help' ? 0 : 2) }
+} catch (e) { console.error(`kids-kit: ${(e as Error).message}`); process.exit(1) }
