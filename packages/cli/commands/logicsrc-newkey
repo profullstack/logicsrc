@@ -1,143 +1,251 @@
 #!/usr/bin/env python3
-"""logicsrc newkey [name] [--dry-run]: replace a key that only you can make on a website. It walks you through it.
+"""logicsrc rotate-keys [name] [--auto] [--dry-run]: replace your provider keys. It does what it can by itself and asks you for the rest.
+(logicsrc newkey is the same command.)
 
-  logicsrc newkey            pick from a list
-  logicsrc newkey npm        also: openai, anthropic, telnyx, elevenlabs, github, stripe, or any KEY_NAME in your vaults
-  logicsrc newkey npm --dry-run   show where the key would go; changes nothing
+  logicsrc rotate-keys       every key: first the ones it can replace alone, then the ones where you must click. Stop any time (q);
+                             run it again to go on where you stopped
+  logicsrc rotate-keys --auto   only the ones it can replace alone; never asks anything
+  logicsrc rotate-keys npm   one of them, or any KEY_NAME in your vaults
+  logicsrc rotate-keys --dry-run   what is left and where each key is used; changes nothing
 
-It opens the right page, says what to click, waits for you to paste the new key (hidden), then writes it to every vault, every site in
-~/www, and the GitHub org and repo secrets of that name, restarts what uses it, and tells you when to delete the old key.
-The key is never printed, put on a command line or kept in a file outside the vaults and app.env."""
-import sys,os,re,json,glob,subprocess,getpass,tempfile,time,urllib.request
+For each key: it opens the page and says what to click, you paste the new key (hidden), it checks that the key works, writes it to every
+vault, site, service and GitHub secret that has the old one, restarts what uses it, tells you which old key to delete, and then checks
+that the old one is really dead. A key that is already dead is skipped. Keys are never printed, put on a command line or logged."""
+import sys,os,re,json,glob,subprocess,getpass,tempfile,time,base64,hashlib,urllib.request,urllib.error,http.client
 from concurrent.futures import ThreadPoolExecutor as P
-os.umask(0o077)
-CFG=json.load(open(os.environ.get('LOGICSRC_FLEET',os.path.expanduser('~/.config/logicsrc/fleet.json')))); TEAM=CFG['team']; OWN=CFG.get('newkey',{}).get('github_owners',[])
-W=os.path.expanduser('~/www'); a=[x for x in sys.argv[1:] if not x.startswith('-')]; dry='--dry-run' in sys.argv
-GUIDE={  # name: (key name, page, what to click, what to do with the old one)
- 'npm':('NPM_TOKEN','https://www.npmjs.com/settings/~/tokens',['Click "Generate New Token".','Name: anything, for example today\'s date. Tick "Bypass two-factor authentication" if you see it.','Leave "Allowed IP ranges" EMPTY.','Packages: "Read and write", "All packages".','Click "Generate token" at the bottom, then Copy.'],'delete every OLDER token in the list'),
- 'openai':('OPENAI_API_KEY','https://platform.openai.com/api-keys',['Click "Create new secret key".','Name: anything. Permissions: All.','Click "Create secret key", then Copy.'],'click the trash can next to every OLDER key'),
- 'anthropic':('ANTHROPIC_API_KEY','https://console.anthropic.com/settings/keys',['Click "Create Key".','Name: anything. Click "Add".','Click "Copy Key".'],'use the three dots next to every OLDER key: Delete'),
- 'telnyx':('TELNYX_API_KEY','https://portal.telnyx.com/#/app/api-keys',['Click "Create API Key".','Click "Create", then copy it.'],'delete every OLDER key'),
- 'elevenlabs':('ELEVENLABS_API_KEY','https://elevenlabs.io/app/settings/api-keys',['Click "Create API Key".','Turn OFF "Restrict Key", then Create, then Copy.'],'use the three dots next to every OLDER key: Delete'),
- 'github':('GITHUB_TOKEN','https://github.com/settings/tokens',['Click "Generate new token".','Give it the same boxes as the old one.','Click "Generate token", then copy it.'],'click Delete next to every OLDER token'),
- 'stripe':('STRIPE_SECRET_KEY','https://dashboard.stripe.com/apikeys',['Click the three dots next to "Secret key", then "Rotate key".','Expiration: "in 24 hours".','Click "Rotate", then copy the new key.'],'nothing: it stops working by itself after 24 hours')}
-N={k:v[0] for k,v in GUIDE.items()}
-if not a and sys.stdin.isatty():
-    L=list(GUIDE); print('Which key do you want to replace?'); [print(f'  {n}  {k}') for n,k in enumerate(L,1)]; c=input('Type a number: ').strip(); a=[L[int(c)-1] if c.isdigit() and 0<int(c)<=len(L) else c]
-a=[N.get(x.lower(),x) for x in a]
-if a and (len(a[0])>45 or re.match(r'(npm_|sk-|KEY|gh[ps]_)[A-Za-z0-9_-]{16,}',a[0])): sys.exit('STOP: that is the key itself, and now it is on your screen. Delete it on the website, make another one, and run just: logicsrc newkey npm')
-if len(a)!=1 or not re.fullmatch(r'[A-Z][A-Z0-9_]+',a[0]): print(__doc__); sys.exit(2)
-K=a[0]; HOLD=set(CFG.get('newkey',{}).get('do_not_restart',[]))  # a restart locks a vault there
+os.umask(0o077); H=os.path.expanduser('~'); a=[x for x in sys.argv[1:] if not x.startswith('-')]; dry='--dry-run' in sys.argv; auto='--auto' in sys.argv
+if '-h' in sys.argv or '--help' in sys.argv: print(__doc__); sys.exit()
+def cap2(v): t=urllib.request.urlopen('https://2captcha.com/res.php?action=getbalance&json=1&key='+v,timeout=20).read().decode(); return False if 'KEY' in t else True
+def capsolver(v): return not json.loads(urllib.request.urlopen(urllib.request.Request('https://api.capsolver.com/getBalance',json.dumps({'clientKey':v}).encode(),{'content-type':'application/json'}),timeout=20).read()).get('errorId')
+# name: key names, page, what to click, what to do with the old one, how to test a key (url, header, value with {} for the key)
+B='Bearer {}'
+G={
+ 'npm':(['NPM_TOKEN'],'https://www.npmjs.com/settings/~/tokens',['Click "Generate New Token".','Name: today\'s date. Tick "Bypass two-factor authentication" if you see it.','Leave "Allowed IP ranges" EMPTY.','Packages: "Read and write", "All packages".','Click "Generate token" at the bottom, then Copy.'],'delete it from the list',('https://registry.npmjs.org/-/whoami','authorization',B)),
+ 'telnyx':(['TELNYX_API_KEY'],'https://portal.telnyx.com/#/app/api-keys',['Click "Create API Key", then "Create".','Copy the key it shows (it starts with KEY).'],'click the trash can next to it',('https://api.telnyx.com/v2/balance','authorization',B)),
+ 'stripe':(['STRIPE_SECRET_KEY'],'https://dashboard.stripe.com/apikeys',['Click the three dots next to "Secret key", then "Rotate key".','Expiration: "in 24 hours".','Click "Rotate", then copy the new key.'],'nothing to do: it dies by itself after 24 hours',('https://api.stripe.com/v1/balance','authorization',B)),
+ 'github':(['GITHUB_TOKEN','GH_TOKEN'],'https://github.com/settings/tokens',['Click "Generate new token", then "classic".','Tick the same boxes as the old one (usually repo, workflow, read:org).','Click "Generate token" at the bottom, then copy it.'],'click Delete next to it',('https://api.github.com/user','authorization',B)),
+ 'elevenlabs':(['ELEVENLABS_API_KEY'],'https://elevenlabs.io/app/settings/api-keys',['Click "Create API Key".','Turn OFF "Restrict Key", click "Create", then copy it.'],'click the three dots next to it, then Delete',('https://api.elevenlabs.io/v1/models','xi-api-key','{}')),
+ 'supabase':(['SUPABASE_ACCESS_TOKEN'],'https://supabase.com/dashboard/account/tokens',['Click "Generate new token".','Name: today\'s date. Click "Generate token", then Copy.'],'click the bin next to it',('https://api.supabase.com/v1/organizations','authorization',B)),
+ 'gemini':(['GEMINI_API_KEY'],'https://aistudio.google.com/apikey',['Click "Create API key" and pick the same project.','Copy it.'],'click it, then Delete',('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1','x-goog-api-key','{}')),
+ 'vast':(['VAST_API_KEY'],'https://cloud.vast.ai/manage-keys/',['Open "API Keys", click "New".','Name: today\'s date, all permissions. Create it, then copy it.'],'click the trash can next to it',('https://console.vast.ai/api/v0/users/current/','authorization',B)),
+ 'openai':(['OPENAI_API_KEY'],'https://platform.openai.com/api-keys',['Click "Create new secret key".','Name: today\'s date. Permissions: All.','Click "Create secret key", then Copy.'],'click the trash can next to it',('https://api.openai.com/v1/models','authorization',B)),
+ 'anthropic':(['ANTHROPIC_API_KEY'],'https://console.anthropic.com/settings/keys',['Click "Create Key".','Name: today\'s date. Click "Add", then "Copy Key".'],'click the three dots next to it, then Delete',('https://api.anthropic.com/v1/models','x-api-key','{}')),
+ 'twilio':(['TWILIO_AUTH_TOKEN'],'https://console.twilio.com/us1/account/keys-credentials/api-keys',['Find "Auth Tokens" and click "Create" next to Secondary.','Copy the secondary token.','(Later it asks you to click "Promote to primary": that kills the old one.)'],'click "Promote to primary" next to the new token',None),
+ 'valueserp':(['VALUESERP_API_KEY'],'https://app.valueserp.com/api-playground',['Open your account menu, then "API Key".','Click to reset the key, then copy it.'],'nothing to do: the reset killed it',None),
+ '2captcha':(['TWOCAPTCHA_API_KEY'],'https://2captcha.com/setting',['Find "API key" and click to change it.','Copy the new one.'],'nothing to do: the change killed it',cap2),
+ 'capsolver':(['CAPSOLVER_API_KEY'],'https://dashboard.capsolver.com/dashboard/overview',['Next to "API Key" click reset.','Copy the new one.'],'nothing to do: the reset killed it',capsolver),
+ 'livekit':(['LIVEKIT_API_SECRET'],'https://cloud.livekit.io/projects/p_/settings/keys',['STOP: LiveKit gives a key AND a secret that belong together. Press s to skip and ask your helper.'],'delete it',None),
+ 'alpaca':(['APCA_API_SECRET_KEY'],'https://app.alpaca.markets/brokerage/dashboard/overview',['STOP: Alpaca gives a key ID AND a secret that belong together. Press s to skip and ask your helper.'],'nothing',None),
+}
+try: CFG=json.load(open(os.environ.get('LOGICSRC_FLEET',H+'/.config/logicsrc/fleet.json')))
+except FileNotFoundError: sys.exit('~/.config/logicsrc/fleet.json is missing; start from fleet.example.json next to this program')
+TEAM=CFG['team']; NK=CFG.get('newkey',{}); HOLD=set(NK.get('do_not_restart',[])); OWN=NK.get('github_owners',[]); LATER=NK.get('leave_out',[]); W=H+'/www'
 run=lambda c,**k: subprocess.run(c,capture_output=True,text=True,**k)
-r=run(['logicsrc','teams','secrets',TEAM,'--format','json'])
-if r.returncode: sys.exit('logicsrc is not reachable; nothing changed')
-vaults=[(x['project'],x['env']) for x in json.loads(r.stdout) if x['key']==K and 'archive' not in x['vault']]
-line=re.compile(rf'^{K}=.*$',re.M); sites=[f.split('/')[-2] for f in sorted(glob.glob(W+'/*/app.env')) if line.search(open(f,errors='ignore').read())]
-orgs=[o for o in OWN if K in [l.split()[0] for l in run(['gh','secret','list','--org',o]).stdout.splitlines() if l.strip()]]
-def reps(o): return [x['nameWithOwner'] for x in json.loads(run(['gh','repo','list',o,'--limit','400','--no-archived','--json','nameWithOwner']).stdout or '[]')]
-def has(x):
-    q=run(['gh','secret','list','-R',x]); return x if q.returncode==0 and K in [l.split()[0] for l in q.stdout.splitlines() if l.strip()] else None
-allr=[x for o in OWN for x in reps(o)]
-with P(8) as p: repos=[x for x in p.map(has,allr) if x]
-print(f'GitHub repos: {len(repos)} of {len(allr)} checked: {", ".join(repos)}')
-print(f'{K}: {len(vaults)} vaults, {len(sites)} sites here ({", ".join(sites) or "none"}), GitHub orgs: {", ".join(orgs) or "none"}')
-if not vaults and not sites and not orgs and not repos: sys.exit('nobody uses that name')
-SCAN=r'''
+if a and (len(a[0])>45 or re.match(r'(npm_|sk-|sk_|KEY0|gh[ps]_)[A-Za-z0-9_-]{12,}',a[0])): sys.exit('STOP: that is the key itself, and now it is on your screen. Delete it on the website, make another one, and run just: logicsrc rotate-keys')
+tty=sys.stdin.isatty(); a=a or ['all']
+if a[0].lower()=='all': todo=sorted((k for k in G if k not in LATER),key=lambda k:k not in('telnyx',))
+elif a[0].lower() in G: todo=[a[0].lower()]
+elif re.fullmatch(r'[A-Z][A-Z0-9_]+',a[0]): todo=[next((k for k,v in G.items() if a[0] in v[0]),a[0])]
+else: print(__doc__); sys.exit(2)
+if not dry and not auto and not tty: sys.exit('run this yourself, in a terminal')
+def telnyx(m,path,k,b=None):
+    c=http.client.HTTPSConnection('api.telnyx.com',timeout=30); c.request(m,'/v2/api_keys'+path,None if b is None else json.dumps(b),{'authorization':B.format(k),'content-type':'application/json','user-agent':'logicsrc'})
+    r=c.getresponse(); t=r.read()
+    if r.status>=300: raise RuntimeError(f'Telnyx answered {r.status}')
+    return json.loads(t) if t.strip() else {}
+def telnyx_new(old): return telnyx('POST','',old,{'tags':['logicsrc-'+time.strftime('%F')]})['data']['api_key']
+def telnyx_kill(old,new):
+    ids=[x['id'] for x in telnyx('GET','?page%5Bsize%5D=100',new)['data'] if old.startswith(x['id'])]
+    if len(ids)!=1: raise RuntimeError('cannot tell which key is the old one')
+    telnyx('DELETE','/'+ids[0],new)
+AUTO={'telnyx':(telnyx_new,telnyx_kill)}  # keys the provider's own API can make and delete
+hid=lambda v: hashlib.sha256(v.encode()).hexdigest()[:16]
+SF=H+'/.local/state/logicsrc/newkey.json'; os.makedirs(os.path.dirname(SF),exist_ok=True)
+ST=json.load(open(SF)) if os.path.exists(SF) else {}
+def mark(v,what): ST[hid(v)]=[what,time.strftime('%F %T')]; open(SF,'w').write(json.dumps(ST,indent=1))
+val=lambda s: re.sub(r'^(["\'])(.*)\1$',r'\2',s.strip())
+def alive(t,v):
+    """True: the provider accepts it. False: it refuses it. None: cannot tell."""
+    if not t: return None
+    if callable(t):
+        try: return t(v)
+        except Exception: return None
+    try: urllib.request.urlopen(urllib.request.Request(t[0],headers={t[1]:t[2].format(v),'user-agent':'logicsrc','anthropic-version':'2023-06-01'}),timeout=20); return True
+    except urllib.error.HTTPError as e:
+        return False if e.code==401 or (e.code in(400,403) and re.search(r'invalid|not valid|expired|revoked|disabled',e.read(2000).decode(errors='ignore'),re.I)) else True if e.code in(402,403,429) else None
+    except Exception: return None
+# one program for every machine: find files, services and containers that have the old value; with "new", replace it and restart the service
+AGENT=r'''
 import sys,os,json,glob,subprocess
-old=[x.encode() for x in json.loads(sys.stdin.readline())]; hit=set(); H=os.path.expanduser('~')
-pats=[H+'/www/*/*.env',H+'/www/*/*/.env',H+'/www/*/.env','/mnt/*/www/*/*.env','/mnt/*/www/*/*/.env',H+'/.local/share/*/*.env',H+'/.config/*/*',H+'/.config/*/*/*',H+'/.npmrc','/root/.local/share/*/*.env','/root/.config/*/*','/root/.npmrc','/home/*/.local/share/*/*.env','/home/*/.config/*/*.env','/home/*/.npmrc','/etc/*/*.env','/etc/*.env','/etc/systemd/system/*.service','/opt/*/.env','/opt/*/*.env','/srv/*/*.env']
+q=json.loads(sys.stdin.read()); old=q['old'].encode(); new=(q.get('new') or '').encode(); hold=q.get('hold',[]); H=os.path.expanduser('~'); fixed=[];left=[];units=set()
+sh=lambda *c: subprocess.run(c,capture_output=True,text=True)
+pats=[H+'/www/*/*.env',H+'/www/*/*/.env',H+'/www/*/.env','/mnt/*/www/*/*.env','/mnt/*/www/*/*/.env',H+'/.local/share/*/*.env',H+'/.config/*/*',H+'/.config/*/*/*',H+'/.npmrc','/root/.local/share/*/*.env','/root/.config/*/*','/root/.npmrc','/home/*/.local/share/*/*.env','/home/*/.config/*/*','/home/*/.npmrc','/etc/*/*.env','/etc/*.env','/opt/*/.env','/opt/*/*.env','/srv/*/*.env','/etc/systemd/system/*.service']
+seen=set()
 for p in pats:
     for f in glob.glob(p,include_hidden=True):
-        if '.bak' in f or 'retired' in f or '.prev' in f or not os.path.isfile(f): continue
+        if f in seen or '.bak' in f or 'retired' in f or '.prev' in f or 'backup' in f or not os.path.isfile(f): continue
+        seen.add(f)
         try:
-            if os.path.getsize(f)<2000000 and any(o in open(f,'rb').read() for o in old): hit.add(f)
-        except OSError: pass
+            if os.path.getsize(f)>2000000: continue
+            t=open(f,'rb').read()
+            if old not in t: continue
+            if not new or not (f.endswith('env') or f.endswith('.npmrc') or t.strip()==old) or os.path.islink(f): left.append(f); continue
+            s=os.stat(f); n=f+'.newkey'; fd=os.open(n,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600); os.write(fd,t.replace(old,new)); os.close(fd)
+            if os.getuid()==0: os.chown(n,s.st_uid,s.st_gid)
+            os.chmod(n,s.st_mode&0o777); os.replace(n,f); fixed.append(f)
+        except PermissionError: pass
+        except OSError as e: left.append(f+' ('+type(e).__name__+')')
+if fixed:
+    for scope in ([],['--user']):
+        for u in sh('systemctl',*scope,'list-units','--type=service','--state=running','--plain','--no-legend').stdout.splitlines():
+            u=u.split()[0]; c=sh('systemctl',*scope,'cat',u).stdout
+            if any(f in c for f in fixed): units.add((bool(scope),u))
+    for user,u in units:
+        r=sh('systemctl',*(['--user'] if user else []),'restart',u)
+        fixed.append('restarted '+u) if not r.returncode else left.append('service '+u+' did not restart')
 try:
-    ids=subprocess.run(['docker','ps','-q'],capture_output=True,text=True).stdout.split()
-    if ids:
-        for c in json.loads(subprocess.run(['docker','inspect',*ids],capture_output=True,text=True).stdout):
-            if any(o in e.encode() for e in c['Config'].get('Env') or [] for o in old): hit.add('running container '+c['Name'].lstrip('/'))
+    ids=sh('docker','ps','-q').stdout.split()
+    for c in json.loads(sh('docker','inspect',*ids).stdout) if ids else []:
+        if any(old in e.encode() for e in c['Config'].get('Env') or []): left.append('running container '+c['Name'].lstrip('/'))
 except (OSError,ValueError): pass
-print(json.dumps(sorted(hit)))
+print(json.dumps([sorted(set(fixed)),sorted(set(left))]))
 '''
-def old_values():
-    out=set()
-    for f in glob.glob(W+'/*/app.env'): out|={m.split('=',1)[1].strip().strip('"\'') for m in line.findall(open(f,errors='ignore').read())}
-    with tempfile.TemporaryDirectory(dir='/dev/shm') as d:
-        def one(x):
-            f=f'{d}/{x[0]}--{x[1]}'; run(['logicsrc','teams','pull',TEAM,x[0],x[1],'--env',f])
-            return {m.split('=',1)[1].strip().strip('"\'') for m in line.findall(open(f).read())} if os.path.exists(f) else set()
-        with P(6) as p: [out.update(v) for v in p.map(one,vaults)]
-    return sorted(x for x in out if len(x)>=12)
-def still_used(old):
-    if not old: return [],[]
-    inp=json.dumps(old)+'\n'; b64=__import__('base64').b64encode(SCAN.encode()).decode(); prog=f"python3 -c \"import base64;exec(base64.b64decode('{b64}').decode())\""
-    jobs={'this machine':['bash','-c',prog]}
+def everywhere(old,new=None):
+    prog="python3 -c \"import base64;exec(base64.b64decode('"+base64.b64encode(AGENT.encode()).decode()+"').decode())\""; inp=json.dumps({'old':old,'new':new})
+    jobs={'here':['bash','-c',prog]}
     for b in CFG['boxes']:
-        if b['root'] in('root','sudon'): jobs[b['name']]=['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10',*(b.get('ssh') or b['name']).split(),('sudo -n ' if b['root']=='sudon' else '')+prog]
+        if b['root'] in('root','sudon'): jobs[b['name']]=['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=12',*(b.get('ssh') or b['name']).split(),('sudo -n ' if b['root']=='sudon' else '')+prog]
     def go(kv):
-        try: return kv[0],json.loads(run(kv[1],input=inp,timeout=150).stdout.strip().split('\n')[-1])
+        try: return kv[0],json.loads(run(kv[1],input=inp,timeout=240).stdout.strip().split('\n')[-1])
         except Exception: return kv[0],None
-    with P(8) as p: res=dict(p.map(go,jobs.items()))
-    return [f'{k}: {f}' for k,v in res.items() for f in v or []],[k for k,v in res.items() if v is None]
-if dry: print('vaults:',', '.join('--'.join(v) for v in vaults)); sys.exit(0)
-if not sys.stdin.isatty(): sys.exit('run this yourself, in a terminal')
-g=next((x for x in GUIDE.values() if x[0]==K),None)
-if not g:
-    x=next(iter(json.loads(run(['logicsrc','teams','rotation',TEAM,'-k',K,'--format','json']).stdout or '[]')),{}).get('spec') or {}
-    g=(K,x.get('url') or 'the website this key comes from',['Make a new key like the old one, then copy it.'],'delete the OLD key')
-print(f'\nDO THIS NOW:\n  1. Open {g[1]}   (sign in if it asks)')
-for n,x in enumerate(g[2],2): print(f'  {n}. {x}')
-print(f'  {len(g[2])+2}. Come back here and paste it. Do NOT type it after the command.\n')
-if g[1].startswith('http') and (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY') or sys.platform=='darwin') and not os.environ.get('SSH_CONNECTION'):
-    try: subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',g[1]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    except OSError: pass
-v=getpass.getpass('Paste the new key here (nothing will show), then press Enter: ').strip()
-if len(v)<12 or re.search(r'[\s"\']',v): sys.exit('that does not look like a key; nothing changed')
-if 'NPM' in K:
-    try: who=json.load(urllib.request.urlopen(urllib.request.Request('https://registry.npmjs.org/-/whoami',headers={'authorization':'Bearer '+v}),timeout=15))['username']; print('npm accepts it, account',who)
-    except Exception: sys.exit('npm does not accept that key; nothing changed')
-print('One moment, noting where the old key is used...'); OLD=[x for x in old_values() if x!=v]
-bad=[]
-with tempfile.TemporaryDirectory(dir='/dev/shm') as d:
-    f=d+'/n'; open(f,'w').write(f'{K}={v}\n')
-    def push(x):
-        for _ in range(3):
-            if not run(['logicsrc','teams','push',TEAM,x[0],x[1],'--env',f]).returncode: return True
-            time.sleep(2)
-        bad.append('vault '+'--'.join(x))
-    with P(4) as p: n=sum(map(bool,p.map(push,vaults)))
-    os.path.exists(f) and run(['shred','-u',f])
-print(f'vaults: {n} of {len(vaults)}')
-for o in orgs:
-    vis='all'
-    if run(['gh','secret','set',K,'--org',o,'--visibility',vis],input=v).returncode: bad.append('GitHub '+o)
-for x in repos:
-    if run(['gh','secret','set',K,'-R',x],input=v).returncode: bad.append('GitHub '+x)
-print(f'GitHub repos: {len(repos)-sum(b.startswith("GitHub ") and "/" in b for b in bad)} of {len(repos)}')
-rc=os.path.expanduser('~/.npmrc')
-if K=='NPM_TOKEN' and os.path.exists(rc):
-    t=open(rc).read(); n=re.sub(r'(//registry\.npmjs\.org/:_authToken=).*',lambda m:m[1]+v,t)
-    if n!=t: open(rc+'.new','w').write(n); os.replace(rc+'.new',rc); print('~/.npmrc: done')
-def site(s):
-    f=f'{W}/{s}/app.env'; t=open(f).read(); m=os.stat(f).st_mode&0o777; open(f+'.new','w').write(line.sub(lambda _:f'{K}={v}',t)); os.chmod(f+'.new',m); os.replace(f+'.new',f)
-    if s in HOLD: return f'{s}: saved, NOT restarted (its vault would lock)'
+    r={}
+    for k in jobs: r.update([go((k,jobs[k]))]) if new else None  # one machine at a time when changing things
+    if not new:
+        with P(8) as p: r=dict(p.map(go,jobs.items()))
+    return [f'{k}: {x}' for k,v in r.items() for x in (v or [[],[]])[0]],[f'{k}: {x}' for k,v in r.items() for x in (v or [[],[]])[1]],[k for k,v in r.items() if v is None]
+r=run(['logicsrc','teams','secrets',TEAM,'--format','json'])
+if r.returncode: sys.exit('logicsrc is not reachable; nothing changed')
+IDX=json.loads(r.stdout)
+def inventory(names):
+    """old value -> where it is: vaults [(project, env, key name)] and sites here"""
+    out={}; vs=sorted({(x['project'],x['env']) for x in IDX if x['key'] in names and 'archive' not in x['vault'] and x['env']!='example'}); rx=re.compile(r'^('+'|'.join(names)+r')=(.*)$',re.M)
+    add=lambda v,k,x: len(v)>=12 and out.setdefault(v,{'vaults':[],'sites':[]})[k].append(x)
+    with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as d:
+        def one(x):
+            f=f'{d}/{x[0]}--{x[1]}'
+            for _ in range(2):
+                run(['logicsrc','teams','pull',TEAM,x[0],x[1],'--env',f])
+                if os.path.exists(f): return x,rx.findall(open(f).read())
+            return x,[]
+        with P(6) as p:
+            for x,m in p.map(one,vs): [add(val(v),'vaults',(*x,k)) for k,v in m]
+    for f in glob.glob(W+'/*/app.env'): [add(val(v),'sites',f.split('/')[-2]) for k,v in rx.findall(open(f,errors='ignore').read())]
+    return out
+def restart(s):
+    if s in HOLD: return f'{s}: saved. NOT restarted, because that locks its vault'
     c=['docker','compose','-f','docker-compose.app.yml','--env-file','deploy.env']; q=lambda *x,**k: run(c+list(x),cwd=f'{W}/{s}',**k)
     sv=[x for x in q('ps','--services','--status','running').stdout.split() if re.fullmatch(r'[\w-]+',x)]
-    if not sv: return f'{s}: saved (site is off)'
-    i=q('ps','-q','app' if 'app' in sv else sv[0]).stdout.split()[-1]; img=run(['docker','inspect',i,'--format','{{.Config.Image}}']).stdout.strip()
-    if q('up','-d','--no-build','--no-deps',*sv,env={**os.environ,'APP_IMAGE':img}).returncode: bad.append(s); return f'{s}: RESTART FAILED'
-    for _ in range(50):
-        i=q('ps','-q','app' if 'app' in sv else sv[0]).stdout.split()[-1]; h=run(['docker','inspect',i,'--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}']).stdout.strip()
-        if h=='running healthy': return f'{s}: done'
+    if not sv: return f'{s}: saved (this site is off)'
+    main='app' if 'app' in sv else sv[0]; i=q('ps','-q',main).stdout.split()[-1]; img=run(['docker','inspect',i,'--format','{{.Config.Image}}']).stdout.strip()
+    if q('up','-d','--no-build','--no-deps',*sv,env={**os.environ,'APP_IMAGE':img}).returncode: return f'{s}: PROBLEM, did not restart'
+    for _ in range(60):
+        i=q('ps','-q',main).stdout.split()[-1]
+        if run(['docker','inspect',i,'--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}']).stdout.strip()=='running healthy': return f'{s}: done'
         time.sleep(3)
-    bad.append(s); return f'{s}: NOT HEALTHY'
-with P(3) as p:
-    for x in p.map(site,sites): print(x,flush=True)
-print('Checking every server for anything still using the old key...')
-left,blind=still_used(OLD)
-if left: print('STILL USING THE OLD KEY:\n  '+'\n  '.join(left))
-if blind: print('Could not check: '+', '.join(blind))
-if bad: print('PROBLEMS: '+', '.join(bad))
-if bad or left or blind: print('Do NOT delete the old key yet. Show this to whoever helps you.'); sys.exit(1)
-print(f'ALL DONE. LAST STEP: on {g[1]}, {g[3]}. Keep the one you just made.')
+    return f'{s}: PROBLEM, not healthy'
+_gh=None
+def github(names):
+    global _gh
+    if _gh is None:
+        repos=[x['nameWithOwner'] for o in OWN for x in json.loads(run(['gh','repo','list',o,'--limit','500','--no-archived','--json','nameWithOwner']).stdout or '[]')]
+        def ls(c): r=run(['gh','secret','list',*c]); return c,[l.split()[0] for l in r.stdout.splitlines() if l.strip()]
+        with P(8) as p: _gh=list(p.map(ls,[['--org',o] for o in OWN]+[['-R',x] for x in repos]))
+    return [(c,k) for c,ks in _gh for k in ks if k in names]
+def one(name,n,total):
+    names,url,steps,kill,test=G.get(name) or ([name],None,None,None,None)
+    if not url:
+        x=next(iter(json.loads(run(['logicsrc','teams','rotation',TEAM,'-k',name,'--format','json']).stdout or '[]')),{}).get('spec') or {}
+        url,steps,kill=x.get('url') or 'the website this key comes from',['Make a new key like the old one, then copy it.'],'delete it'
+    print(f'\n{"="*70}\n[{n} of {total}] {name.upper()}: looking for it...',flush=True); inv=sorted(inventory(names).items(),key=lambda kv:-len(kv[1]['vaults'])-len(kv[1]['sites']))
+    if not inv: print('  not used anywhere'); return 'none'
+    res='done'
+    for g,(old,at) in enumerate(inv,1):
+        sites=sorted(set(at['sites'])); where=f'{len(at["vaults"])} vaults'+(f', sites: {", ".join(sites)}' if sites else ''); tail='...'+old[-4:]
+        if ST.get(hid(old),[''])[0]=='new': print(f'  key {tail}: you made this one here already'); continue
+        live=alive(test,old)
+        if live is False: print(f'  key {tail} ({where}): already dead, a hacker cannot use it. Skipped'); continue
+        print(f'\n  KEY {g} of {len(inv)}, it ends in {tail}\n  used by: {where}')
+        if dry: print('  this one needs '+('nobody: it is automatic' if name in AUTO else 'YOU, to delete it' if not sites else 'YOU')); res='left'; continue
+        if auto and name not in AUTO: res='left'; continue
+        if auto and set(sites)&HOLD: print('  skipped: needs a restart of '+', '.join(sorted(set(sites)&HOLD))+', which locks its vault'); res='left'; continue
+        if live and not sites and name not in AUTO:
+            _,left,blind=everywhere(old)
+            if not left and not blind:
+                print(f'\n  Nothing uses this key any more, so you do not need a new one.\n  JUST DELETE IT: open {url}\n  find the key ending in {tail}, and {kill}.')
+                c=input('  Press Enter when it is gone (s = later, q = stop for today): ').strip().lower()
+                if c=='q': return 'quit'
+                if c!='s' and alive(test,old) is not True: mark(old,'dead'); print('  Confirmed: it is dead.')
+                else: res='left'; c!='s' and print('  It still works, so it is not gone yet. Going on.')
+                continue
+        v=None
+        if name in AUTO:
+            try: v=AUTO[name][0](old); print('  Made a new key by itself.')
+            except Exception as e:
+                print('  Could not make it automatically:',type(e).__name__)
+                if auto: res='left'; continue
+        if not v:
+            print(f'\n  DO THIS NOW:\n   1. Open {url}\n      (sign in if it asks)'); [print(f'   {i}. {x}') for i,x in enumerate(steps,2)]
+            print(f'   {len(steps)+2}. Come back here, paste it and press Enter. Nothing will show.\n')
+            if url.startswith('http') and (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY') or sys.platform=='darwin') and not os.environ.get('SSH_CONNECTION'):
+                try: subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',url],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                except OSError: pass
+            while True:
+                v=getpass.getpass('  Paste the new key (s = skip this one, q = stop for today): ').strip()
+                if v in('q','Q'): return 'quit'
+                if v in('s','S',''): print('  skipped'); res='left'; break
+                if len(v)<12 or re.search(r'[\s"\']',v): print('  That does not look like a key. Copy it again.'); continue
+                if v==old: print('  That is the OLD key. Make a new one first.'); continue
+                ok=alive(test,v)
+                if ok is False: print('  The website does not accept that key. Copy it again, or make another one.'); continue
+                print('  The key works.' if ok else '  (This one cannot be tested from here.)'); break
+        if v in('s','S',''): continue
+        bad=[]; print('  Saving it everywhere. This takes a few minutes, leave it open...',flush=True)
+        with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as d:
+            by={}; [by.setdefault(x[:2],set()).add(x[2]) for x in at['vaults']]
+            def push(kv):
+                (p,e),ks=kv; f=f'{d}/{p}--{e}'; open(f,'w').write(''.join(f'{k}={v}\n' for k in ks))
+                for _ in range(3):
+                    if not run(['logicsrc','teams','push',TEAM,p,e,'--env',f]).returncode: return True
+                    time.sleep(2)
+                bad.append(f'vault {p}--{e}')
+            with P(4) as p: ok=sum(map(bool,p.map(push,by.items())))
+        mark(v,'new'); print(f'  vaults: {ok} of {len(by)}')
+        if g==1:
+            for c,k in github(names):
+                if run(['gh','secret','set',k,*c,*(['--visibility','all'] if c[0]=='--org' else [])],input=v).returncode: bad.append('GitHub '+c[1])
+            print(f'  GitHub: {len(github(names))} places')
+        fixed,_,blind=everywhere(old,v); print(f'  files and services: {len(fixed)} updated')
+        with P(3) as p:
+            for x in p.map(restart,sites): print('   ',x,flush=True); 'PROBLEM' in x and bad.append(x)
+        _,left,b2=everywhere(old); left=[x for x in left if not any(x.endswith('running container '+re.sub(r'[^a-z0-9]','',s)+'-app-1') for s in HOLD)]; blind=sorted(set(blind)|set(b2))
+        if left or blind or bad:
+            print('\n  NOT FINISHED. Do NOT delete the old key yet. Give this list to your helper:'); [print('   -',x) for x in bad+left+[f'could not look at {x}' for x in blind]]; res='left'; continue
+        if name in AUTO:
+            try: AUTO[name][1](old,v); time.sleep(5); mark(old,'dead'); print('  Old key deleted.'+(' Confirmed dead.' if alive(test,old) is False else '')); continue
+            except Exception as e: print('  Could not delete the old key automatically:',type(e).__name__,str(e)[:80])
+        if auto: res='left'; continue
+        print(f'\n  LAST STEP: on {url}\n  find the OLD key, the one ending in {tail}, and {kill}.')
+        while True:
+            c=input('  Press Enter when that is done (s = later): ').strip().lower()
+            if c=='s': res='left'; break
+            dead=alive(test,old)
+            if dead is True: print(f'  The old key {tail} still works. Delete exactly that one, then press Enter again.'); continue
+            mark(old,'dead'); print('  Confirmed: the old key is dead.' if dead is False else '  Thank you. (This one cannot be checked from here.)'); break
+    return res
+out={}
+for n,k in enumerate(todo,1):
+    out[k]=one(k,n,len(todo))
+    if out[k]=='quit': break
+left=[k for k in todo if out.get(k) not in('done','none')]
+print('\n'+'='*70); print('ALL DONE.' if not left and not dry else f'Still to do: {", ".join(left)}\nGo on any time with: logicsrc rotate-keys{"" if a[0]=="all" else " "+a[0]}')
+if a[0].lower()=='all' and LATER: print('Left out on purpose: '+', '.join(LATER))

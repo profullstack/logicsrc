@@ -1564,7 +1564,8 @@ program.addHelpText(
   "after",
   `
 Your machines and keys (settings: ~/.config/logicsrc/fleet.json):
-  logicsrc newkey          replace a key only you can make: it says what to click, you paste it once
+  logicsrc rotate-keys     replace your provider keys: does what it can alone, then says what to click and waits
+                           for the paste (one key: logicsrc rotate-keys npm)
   logicsrc setpw           one password everywhere: machines, KDE wallets, CoinPay, logicsrc
   logicsrc box-passwords   a new random password on every machine (after a break-in)
   logicsrc ssh-rotate      new SSH keys on every machine
