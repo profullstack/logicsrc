@@ -304,6 +304,11 @@ was the weaker link; ML-KEM-1024 closes that gap. Compatibility:
   the X-Wing seed is kept, `<x25519>.<ml-kem-1024>.<x-wing>`. Re-paste it in
   browsers and re-import it on other machines after the upgrade.
 
+- `logicsrc teams key --save-to-vault` (CLI 0.23.0) keeps that key in your
+  personal vault, so its password or recovery key opens your team vaults on any
+  machine: `logicsrc login`, `logicsrc vault sync`, `logicsrc vault recover`.
+  See [the trade-off](./opencreds/security.md#the-team-identity-key-kept-in-the-vault-opt-in).
+
 **Downgrade pins (CLI 0.22.0).** Which wrap a grant gets follows the recipient
 key the server hands back, so the floor has to come from local policy, not
 from that answer. Once a machine has sealed a grant to an identity with

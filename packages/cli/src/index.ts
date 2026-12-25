@@ -38,6 +38,7 @@ import {
 import { registerKeysCommands } from "./keys.js";
 import { registerKeyringCommands } from "./keyring-cmd.js";
 import { registerPasswdCommand } from "./passwd.js";
+import { refreshAccountTeamKeyCopy, teamKeyVaultAction } from "./team-key-command.js";
 import { sshAgentAction, sshListAction, sshPullAction, sshPushAction } from "./ssh.js";
 import { credentialsRotateAction } from "./rotate.js";
 import { teamsQueueDueAction, teamsRotateFromQueue, teamsRotateKeysAction, teamsRotationAction, teamsRotationApproveAction, teamsRotationSetAction } from "./rotate-keys.js";
@@ -1098,6 +1099,9 @@ Examples:
   logicsrc teams key               print it
   logicsrc teams key | pbcopy      straight to the clipboard (macOS; wl-copy / xclip on Linux)
   logicsrc teams key --import < key   use a key copied from your other machine (must be the registered one)
+  logicsrc teams key --save-to-vault  keep it in your personal vault: that vault's password and recovery
+                                      key then open your team vaults too, on any machine you log in on
+  logicsrc teams key --from-vault     put the key kept in your personal vault on this machine
 
 With LOGICSRC_API_KEY set to a machine key, it prints that key's own identity
 instead. On a box that loses its files between runs (an agent sandbox, an
@@ -1107,8 +1111,13 @@ written to disk.
 `
   )
   .option("--import", "Read an identity secret key (or identity.json) from stdin and use it on this machine")
+  .option("--save-to-vault", "Keep a copy in your personal vault, so its password or recovery key opens your team vaults too")
+  .option("--from-vault", "Use the copy kept in your personal vault on this machine")
   .option("--format <format>", "table, json, or markdown", "table")
-  .action((options) => (options.import ? teamsKeyImportAction({ format: options.format as OutputFormat }) : teamsKeyAction()));
+  .action((options) => {
+    if (options.saveToVault || options.fromVault) return teamKeyVaultAction({ save: Boolean(options.saveToVault) });
+    return options.import ? teamsKeyImportAction({ format: options.format as OutputFormat }) : teamsKeyAction();
+  });
 
 teams
   .command("rotate-identity")
@@ -1122,7 +1131,10 @@ to it). The vault keys are unchanged, so if the old secret key leaked, follow
 with: logicsrc teams rekey <team> --all
 Other machines then import the new key: logicsrc teams key | ssh other 'logicsrc teams key --import'`
   )
-  .action((options) => teamsRotateIdentityAction({ format: options.format as OutputFormat }));
+  .action(async (options) => {
+    await teamsRotateIdentityAction({ format: options.format as OutputFormat });
+    await refreshAccountTeamKeyCopy();
+  });
 
 teams
   .command("pq-upgrade")
@@ -1152,7 +1164,10 @@ nothing is changed or registered: it prints the identity with an ML-KEM-1024 key
 added. Store that as the new LOGICSRC_IDENTITY_KEY; the next command run with it
 registers the public key. Repeating it on a fresh box never orphans a grant.`
   )
-  .action((options) => teamsPqUpgradeAction({ status: Boolean(options.status), format: options.format as OutputFormat }));
+  .action(async (options) => {
+    await teamsPqUpgradeAction({ status: Boolean(options.status), format: options.format as OutputFormat });
+    if (!options.status) await refreshAccountTeamKeyCopy();
+  });
 
 teams
   .command("rekey")

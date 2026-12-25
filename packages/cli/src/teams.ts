@@ -386,7 +386,8 @@ export async function loginAction(options: { apiUrl?: string; token?: string; ap
   rmSync(activeKeyPath(), { force: true });
 
   if (keyMismatch) {
-    throw new Error(`Logged in${email ? ` as ${email}` : ""}, but this machine's identity key is not the registered one, so it cannot open any vault.\n${keyMismatch}`);
+    throw new Error(`Logged in${email ? ` as ${email}` : ""}, but this machine's identity key is not the registered one, so it cannot open any vault.\n${keyMismatch}\n` +
+      "If your personal vault keeps a copy of the key, run `logicsrc vault sync`, then `logicsrc vault unlock` (or `logicsrc vault recover` with the recovery key): it puts the key on this machine.");
   }
   console.error(`Logged in${email ? ` as ${email}` : ""}. Identity key registered on ${apiUrl}.`);
   print({ email, apiUrl }, "table");

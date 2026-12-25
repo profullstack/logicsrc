@@ -281,4 +281,5 @@ export {
   type SecretCategory,
 } from "./categories.js";
 
+export { readSession } from "./session.js";
 export { promptSecret, promptNewSecret, resolveSecretFlag } from "./prompt.js";
