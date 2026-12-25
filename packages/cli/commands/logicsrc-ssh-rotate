@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""logicsrc ssh-rotate: new SSH keys on every machine, old ones dead, in one run.
+
+  logicsrc ssh-rotate            plan: who is reachable, which keys would change
+  logicsrc ssh-rotate --approve  rotate (add new -> test -> switch -> remove old -> prove old is refused)
+  --lockdown                  BREAK-IN: first block every machine key except this box's and the phone's, and
+                              drop everyone else's open SSH sessions (seconds), then rotate as above
+  --skip a,b                  leave these hosts out (they keep trusting their current keys)
+
+Old keys are removed only after every new key has logged in. Any failure before that
+leaves the old keys working. Private keys never leave the machine that made them.
+Fleet: ~/.config/fleet-ssh-rotate/fleet.json"""
+import sys,json,os,subprocess,time,shlex,re
+from concurrent.futures import ThreadPoolExecutor as P
+HOME=os.path.expanduser('~'); F0=json.load(open(HOME+'/.config/fleet-ssh-rotate/fleet.json')); F=F0['hosts']
+go='--approve' in sys.argv; skip=set(sys.argv[sys.argv.index('--skip')+1].split(',')) if '--skip' in sys.argv else set()
+H={k:v for k,v in F.items() if k not in skip}; stamp=time.strftime('%Y%m%dT%H%M%S'); T0=time.time()
+say=lambda *a:print(f'[{time.time()-T0:5.1f}s]',*a,flush=True)
+def run(h,script,key=None,t=60):
+    c=H[h]
+    if c.get('local'): a=['bash','-s']
+    else:
+        o=['-T','-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=accept-new']
+        if key: o+=['-i',key,'-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','ControlPath=none']+(['-o','IdentityFile='+key])
+        a=['ssh']+o+c['ssh']+['bash -s']
+    for n in range(2):
+        try: r=subprocess.run(a,input=script,capture_output=True,text=True,timeout=t)
+        except subprocess.TimeoutExpired: r=None; continue
+        if r.returncode!=255: break
+    return (r.returncode,r.stdout,r.stderr) if r else (124,'','timeout')
+def each(f,hs): 
+    with P(16) as p: return dict(zip(hs,p.map(f,hs)))
+def die(m): say('STOPPED:',m,'- old keys still work, nothing removed'); sys.exit(1)
+R=each(lambda h:run(h,'echo up')[1].strip().endswith('up'),list(H)); down=[h for h,o in R.items() if not o]
+M=[h for h in H if H[h].get('keys')]
+say('reachable:',', '.join(h for h in H if R[h])); 
+if down: die('not reachable: '+', '.join(down)+' (fix it, or --skip '+','.join(down)+')')
+if not go: say('would rotate:',', '.join(f'{h}:{"+".join(H[h]["keys"])}' for h in M)); sys.exit(0)
+if '--lockdown' in sys.argv:
+    ob=open(HOME+'/.ssh/id_ed25519.pub').read().split()[1].replace('+','\\+')
+    lk=f'''umask 077; f=~/.ssh/authorized_keys; cp -p $f $f.bak-lockdown; sed -E '/^#|^$|command=|{ob.replace("/","[/]")}|{F0.get('keep_keys','github-actions')}/!s/^/#LOCK /' $f > $f.new && [ -s $f.new ] && chmod 600 $f.new && mv $f.new $f && echo "locked $(grep -c '^#LOCK ' $f)"
+me=$(ps -o ppid= -p $$ | tr -d ' '); for p in $(pgrep -u $(id -u) -f 'sshd-session: .*(@|$)' 2>/dev/null); do a=$(ps -o ppid= -p $p | tr -d ' '); [ $p = $me ] && continue; pstree -p $p 2>/dev/null | grep -qE "\\($$\\)|tmux|mosh" && continue; [ "$LOCKKILL" = 1 ] && kill $p; done; true'''
+    K=each(lambda h:run(h,('LOCKKILL=1\n' if not H[h].get('local') and not H[h].get('keep_sessions') else '')+lk)[1].strip().split('\n')[-1],list(H)); say('LOCKED DOWN:',', '.join(f'{h} ({v})' for h,v in K.items()))
+def gen(h):
+    s='umask 077; cd ~/.ssh || exit 1\n'
+    for k in H[h]['keys']:
+        s+=f'''rm -f {k}.next {k}.next.pub; c=$(cut -d" " -f3- {k}.pub | sed -E 's/-20[0-9]{{2}}-[0-9]{{2}}-[0-9]{{2}}.*//'); ssh-keygen -q -t ed25519 -N "" -C "$c-{time.strftime('%Y-%m-%d')}" -f {k}.next </dev/null && echo "K {k} $(cut -d" " -f2 {k}.pub) $(cut -d" " -f2- {k}.next.pub)"\n'''
+    return [l.split(' ',4)[1:] for l in run(h,s)[1].splitlines() if l.startswith('K ')]
+G=each(gen,M); bad=[h for h in M if len(G[h])!=len(H[h]['keys'])]
+if bad: die('key generation failed on '+str(bad))
+pairs=[(old,new,com) for h in M for _,old,new,com in G[h]]; say('new keys made:',len(pairs))
+import hashlib,base64  # tell ThreatCrush first, so our own rotation does not page; a failure here only means extra alerts
+fp=lambda b:'SHA256:'+base64.b64encode(hashlib.sha256(base64.b64decode(b)).digest()).decode().rstrip('=')
+try: say(subprocess.run([os.path.dirname(os.path.realpath(__file__))+'/logicsrc-ssh-expect']+[fp(n) for _,n,_ in pairs],capture_output=True,text=True,timeout=60).stdout.strip())
+except Exception as e: say('ThreatCrush was not told about the new keys:',type(e).__name__)
+add='''umask 077; f=~/.ssh/authorized_keys; [ -s $f ] || exit 3; cp -p $f $f.bak-rotate; awk -v P='%s' 'BEGIN{n=split(P,a,"|");for(i=1;i<=n;i++){split(a[i],b,"~");N[b[1]]=b[2];C[b[1]]=b[3]}} {print} {sub(/^#LOCK /,"")} !/^#/{for(o in N)if((i=index($0,o))&&!index($0,"/bin/false"))print substr($0,1,i-1) N[o] " " C[o]}' $f > $f.new && [ $(wc -l < $f.new) -ge $(wc -l < $f) ] && chmod 600 $f.new && mv $f.new $f && echo added'''%'|'.join('~'.join(p) for p in pairs)
+A=each(lambda h:'added' in run(h,add)[1],list(H)); bad=[h for h in H if not A[h]]
+if bad: die('could not add keys on '+str(bad))
+say('new keys trusted on',len(H),'accounts')
+me=next(h for h in M if H[h].get('local')); nk=HOME+'/.ssh/id_ed25519.next'; rem=[h for h in H if not H[h].get('local')]
+def strict(h,key):
+    c=dict(H[h]); s=c['ssh']; g=subprocess.run(['ssh','-G']+s,capture_output=True,text=True).stdout; q=lambda k:re.search(rf'^{k} (.*)$',g,re.M)[1]
+    r=subprocess.run(['ssh','-F','/dev/null','-n','-i',key,'-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','-p',q('port'),q('user')+'@'+q('hostname'),'echo in'],capture_output=True,text=True)
+    return 'in' if 'in' in r.stdout.split() else 'refused' if 'denied' in r.stderr else 'error'
+V=each(lambda h:strict(h,nk),rem); bad=[h for h in rem if V[h]!='in']
+if bad: die('the new key of this machine does not log in to '+str(bad))
+def back(h):  # each machine's new key must log in to the machine named in its "back" setting (skipped without one)
+    d=H[h].get('back')
+    return not d or 'in' in run(h,f'ssh -F /dev/null -n -i ~/.ssh/id_ed25519.next -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new {d} "echo in"')[1].split()
+B=each(back,[h for h in M if h!=me]); bad=[h for h in B if not B[h]]
+if bad: die('new keys on '+str(bad)+' cannot log in')
+say('every new key tested')
+def swap(h):
+    s=f'umask 077; cd ~/.ssh; mkdir -p retired-{stamp}\n'+''.join(f'mv {k} {k}.pub retired-{stamp}/ && mv {k}.next {k} && mv {k}.next.pub {k}.pub && echo SW\n' for k in H[h]['keys'])+H[h].get('after','')+'\n'
+    return run(h,s)[1].count('SW')==len(H[h]['keys'])
+S=each(swap,[h for h in M if h!=me]); S[me]=swap(me); say('switched:',', '.join(h for h in S if S[h]),'| FAILED: '+str([h for h in S if not S[h]]) if not all(S.values()) else '')
+drop="umask 077; f=~/.ssh/authorized_keys; grep -vE '%s' $f > $f.new; [ -s $f.new ] && chmod 600 $f.new && mv $f.new $f && echo dropped"%'|'.join(re.escape(o).replace('/','\\/') if 0 else o.replace('+','\\+') for o,_,_ in pairs)
+D=each(lambda h:'dropped' in run(h,drop)[1],list(H)); say('old keys removed on',sum(D.values()),'of',len(H))
+for h in M:
+    if H[h].get('github'):
+        o,n,c=[(o,n,c) for k,o,n,c in G[h] if k=='id_ed25519'][0]
+        subprocess.run(['gh','ssh-key','add','-','--title',c],input=f'ssh-ed25519 {n} {c}\n',text=True,capture_output=True)
+        i=subprocess.run(['gh','api','user/keys','--jq',f'.[]|select(.key|contains("{o}"))|.id'],capture_output=True,text=True).stdout.split()
+        for x in i: subprocess.run(['gh','api','-X','DELETE','user/keys/'+x],capture_output=True)
+old=f'{HOME}/.ssh/retired-{stamp}/id_ed25519'
+N=each(lambda h:(strict(h,HOME+'/.ssh/id_ed25519'),strict(h,old)),rem); bad={h:v for h,v in N.items() if v!=('in','refused')}
+say('PASS: new key in, old key refused on all',len(rem)) if not bad else say('CHECK:',bad); sys.exit(bool(bad))

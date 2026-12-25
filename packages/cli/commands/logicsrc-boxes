@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""logicsrc boxes: your machines, from ~/.config/logicsrc/fleet.json, one per line:
+name|user|vault key prefix|how root is reached|k (keyboard) or s (server)|ssh arguments|wallet or -
+How root is reached: boxsudo (sudo password from the vault), sudon (sudo -n), root (ssh logs in as root), mac.
+With --get a.b: one setting. The file is yours alone and never leaves this machine; the example is fleet.example.json."""
+import json,os,sys
+f=os.environ.get('LOGICSRC_FLEET',os.path.expanduser('~/.config/logicsrc/fleet.json'))
+if sys.argv[1:2]in(['-h'],['--help']): print(__doc__); sys.exit()
+try: d=json.load(open(f))
+except FileNotFoundError: sys.exit(f'{f} is missing; copy fleet.example.json there and fill it in')
+if sys.argv[1:2]==['--get']:
+    for k in sys.argv[2].split('.'): d=d[k]
+    print(d if isinstance(d,str) else json.dumps(d)); sys.exit()
+for b in d['boxes']: print('|'.join([b['name'],b['user'],b['key'],b['root'],b.get('kind','s'),b.get('ssh') or b['name'],'wallet' if b.get('kde_wallet') else '-']))

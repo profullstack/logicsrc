@@ -538,3 +538,20 @@ logicsrc teams rotate-keys <team> <project> prod --key CRON_SECRET --propagate -
 
 Check the site, then widen to `--scheduled` once a couple of single rotations
 have gone through cleanly.
+
+## Machines, passwords and keys only you can make
+
+These ship with the CLI as `logicsrc <word>`. They read your machines from `~/.config/logicsrc/fleet.json`
+(start from `packages/cli/commands/fleet.example.json`); that file stays on your machine.
+
+| command | what it does |
+| --- | --- |
+| `logicsrc newkey [name]` | replaces a key you must make on a website: it opens the page, says what to click, takes the paste at a hidden prompt, then writes every vault, site and GitHub secret and restarts what uses it |
+| `logicsrc setpw` | one password you choose, on every machine, KDE wallet, CoinPay and logicsrc |
+| `logicsrc box-passwords` | a new random password per machine (dry run without `--live`) |
+| `logicsrc ssh-rotate` | new SSH keys everywhere; old ones go only after every new one has logged in |
+| `logicsrc kde-wallet` | KDE wallets: `status`, `rekey`, `reset` |
+| `logicsrc boxpw <machine>` | shows a saved machine password, in a terminal only |
+| `logicsrc kids-kit` | one encrypted page for your family: instructions, wallets, passwords |
+
+Any `logicsrc-<word>` program on your PATH also runs as `logicsrc <word>`; built-in commands always win.

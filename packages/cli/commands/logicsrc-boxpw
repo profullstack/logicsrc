@@ -1,0 +1,8 @@
+#!/bin/bash
+# logicsrc boxpw <machine>: show a machine's saved login password, in your terminal only.
+export PATH="$(dirname "$(readlink -f "$0")"):$PATH"; TEAM=$(logicsrc-boxes --get team); VP=$(logicsrc-boxes --get vault.project); VE=$(logicsrc-boxes --get vault.env)
+r=$(logicsrc-boxes | awk -F'|' -v n="${1:-}" 'n!="" && index($1,n)==1{print; exit}'); [ -n "$r" ] || { sed -n 2p "$0"; logicsrc-boxes | cut -d'|' -f1 | tr '\n' ' '; echo; exit 1; }
+IFS='|' read -r _ u k _ <<<"$r"; K=${k}_${u^^}_PASSWORD; [ -t 1 ] || { echo "boxpw only prints to a terminal"; exit 1; }
+umask 077; d=$(mktemp -d ~/.boxpw.XXXXXX); trap 'shred -u "$d"/e 2>/dev/null; rmdir "$d" 2>/dev/null' EXIT
+logicsrc teams pull "$TEAM" "$VP" "$VE" --env "$d/e" >/dev/null 2>&1 || { echo "could not open the vault; try: logicsrc login"; exit 1; }
+grep -E "^$K=" "$d/e" | sed -E "s/=[\"']?/   /; s/[\"']\$//"

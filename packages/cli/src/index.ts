@@ -36,6 +36,7 @@ import {
   prepareApiKeyAuth
 } from "./teams.js";
 import { registerKeysCommands } from "./keys.js";
+import { findExternalCommand, runExternalCommand } from "./external-command.js";
 import { registerKeyringCommands } from "./keyring-cmd.js";
 import { registerPasswdCommand } from "./passwd.js";
 import { refreshAccountTeamKeyCopy, teamKeyVaultAction } from "./team-key-command.js";
@@ -1559,7 +1560,23 @@ registerMcpCommands(program);
 // Every other word under `logicsrc openspec` is OpenSpec.dev's own CLI.
 registerOpenSpecDevPassthrough(openspec);
 
-program.parseAsync(process.argv).catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+program.addHelpText(
+  "after",
+  `
+Your machines and keys (settings: ~/.config/logicsrc/fleet.json):
+  logicsrc newkey          replace a key only you can make: it says what to click, you paste it once
+  logicsrc setpw           one password everywhere: machines, KDE wallets, CoinPay, logicsrc
+  logicsrc box-passwords   a new random password on every machine (after a break-in)
+  logicsrc ssh-rotate      new SSH keys on every machine
+  logicsrc kde-wallet      KDE wallets: status, rekey, reset
+  logicsrc boxpw <machine> show a machine's saved password
+  logicsrc kids-kit        one passphrase that opens everything, for your family`
+);
+const builtIn = new Set(program.commands.flatMap((c) => [c.name(), ...c.aliases()]));
+const external = findExternalCommand(process.argv.slice(2), builtIn);
+if (external) process.exitCode = runExternalCommand(external);
+else
+  program.parseAsync(process.argv).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });

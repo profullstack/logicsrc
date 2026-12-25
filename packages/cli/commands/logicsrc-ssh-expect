@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""logicsrc ssh-expect SHA256:... : tell ThreatCrush on every server that these exact keys are ours.
+Used by ssh-rotate just before it adds new keys, so a rotation does not page. Fingerprints only, never names."""
+import sys,subprocess,re,os,json
+from concurrent.futures import ThreadPoolExecutor as P
+fps=[a for a in sys.argv[1:] if re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}',a)]
+if not fps: sys.exit(__doc__)
+D=json.load(open(os.environ.get('LOGICSRC_FLEET',os.path.expanduser('~/.config/logicsrc/fleet.json')))); T=[b for b in D['boxes'] if b['name'] in D.get('threatcrush_expect',[])]
+HOSTS={b['name']:(b.get('ssh') or b['name']).split() for b in T if b['root'] in('root','sudon')}
+PY='''import re,json,sys,tomllib
+p="/etc/threatcrush/threatcrushd.conf"; s=open(p).read(); d=tomllib.loads(s)
+k=d.get("privileged",{}).get("expected_keys",[]); n=k+[x for x in sys.argv[1:] if x not in k]; n=[x for x in n if not x.startswith("SHA256:")]+[x for x in n if x.startswith("SHA256:")][-40:]
+line="expected_keys = "+json.dumps(n)+"\\n"
+m=re.search(r"(?ms)^\\[privileged\\]\\n(.*?)(?=^\\[|\\Z)",s)
+s=s[:m.start()]+"[privileged]\\n"+line+re.sub(r"(?ms)^expected_keys\\s*=\\s*\\[.*?\\]\\s*?\\n","",m[1])+s[m.end():] if m else s.rstrip("\\n")+"\\n\\n[privileged]\\n"+line
+assert tomllib.loads(s)["privileged"]["expected_keys"]==n; open(p,"w").write(s)'''
+def one(h):
+    sc='S=""; [ "$(id -u)" = 0 ] || S="sudo -n"\n$S python3 - '+' '.join(fps)+" <<'PYE' && $S systemctl restart threatcrushd && sleep 3 && $S systemctl is-active threatcrushd\n"+PY+'\nPYE\n'
+    try: r=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10']+HOSTS[h]+['bash -s'],input=sc,capture_output=True,text=True,timeout=40)
+    except subprocess.TimeoutExpired: return h,'timeout'
+    return h,'ok' if r.stdout.strip().endswith('active') and r.returncode==0 else 'FAILED '+r.stderr.strip()[-120:]
+SUDO={b['name']:f"{b['key']}_{b['user'].upper()}_PASSWORD" for b in T if b['root']=='boxsudo'}  # vault key names, read by boxsudo
+def two(h):
+    sc="cat > /root/.fse.py <<'PYE'\n"+PY+"\nPYE\npython3 /root/.fse.py "+' '.join(fps)+" && systemctl restart threatcrushd; rm -f /root/.fse.py; systemctl is-active threatcrushd\n"
+    try: r=subprocess.run([os.path.dirname(os.path.realpath(__file__))+'/logicsrc-boxsudo',h,SUDO[h]],input=sc,capture_output=True,text=True,timeout=55)
+    except subprocess.TimeoutExpired: return h,'timeout'
+    return h,'ok' if r.stdout.strip().endswith('active') and r.returncode==0 else 'off or FAILED'
+with P(8) as p: A=p.map(one,HOSTS); B=p.map(two,SUDO); R=dict([*A,*B])
+print('ThreatCrush knows the new keys:',', '.join(f'{h} {v}' for h,v in R.items())); sys.exit(any(v!='ok' for v in R.values()))

@@ -1,0 +1,6 @@
+#!/bin/bash
+# logicsrc boxsudo <host> <VAULT_KEY> < script: run a script as root on a machine; the sudo password is read from the vault each time.
+export PATH="$(dirname "$(readlink -f "$0")"):$PATH"; TEAM=$(logicsrc-boxes --get team); VP=$(logicsrc-boxes --get vault.project); VE=$(logicsrc-boxes --get vault.env)
+umask 077; d=$(mktemp -d ~/.boxpw.XXXXXX); trap 'shred -u "$d"/e "$d"/s 2>/dev/null; rmdir "$d" 2>/dev/null' EXIT; cat > "$d/s"
+logicsrc teams pull "$TEAM" "$VP" "$VE" --env "$d/e" >/dev/null 2>&1 || { echo "vault not readable"; exit 1; }
+{ grep -E "^$2=" "$d/e" | head -1 | cut -d= -f2- | sed -E "s/^[\"']//; s/[\"']\$//"; cat "$d/s"; } | ssh -T -o LogLevel=ERROR $(logicsrc-boxes | awk -F"|" -v n="$1" '$1==n{print $6}') 'sudo -k; sudo -S -p "" bash -s'
