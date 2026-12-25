@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""logicsrc key-sync [--dry-run]: make every site use the keys that are in its vault. (logicsrc rotate-keys --sync is the same command.)
+
+It looks on every machine for sites (a folder in www with a deploy.env that names a VAULT), and finds
+  - env files (app.env, worker.env, ...) with an older key than the vault
+  - running containers that still have an older key than their env file
+Then it saves the vault's key in the file (a backup stays next to it) and restarts only what is stale.
+Sites in "do_not_restart" (a restart locks their vault) get the file but no restart, and are named at the end.
+Keys are never printed. rotate-keys runs this by itself when it is done."""
+import sys,os,re,json,glob,subprocess,time,socket
+SECRET=re.compile(r'KEY|SECRET|TOKEN|PASS|PRIVATE'); run=lambda *c,**k: subprocess.run(c,capture_output=True,text=True,**k)
+unq=lambda s: re.sub(r'^(["\'])(.*)\1$',r'\2',s.strip()); LINE=re.compile(r'^(?:export )?([A-Za-z_]\w*)=(.*)$',re.M)
+def parse(t): return {k:unq(v) for k,v in LINE.findall(t)}
+def read(f):
+    try: return parse(open(f,errors='ignore').read())
+    except OSError: return {}
+def sites():
+    out={}
+    for p in (os.path.expanduser('~')+'/www/*/','/home/*/www/*/','/mnt/*/www/*/'):
+        for d in glob.glob(p):
+            d=os.path.realpath(d); e=read(d+'/deploy.env')
+            if e.get('VAULT'): out[d]=e
+    return out
+def envfiles(d): return [f for f in glob.glob(d+'/*.env') if '.bak' not in f and not re.search(r'\bbak-|/deploy\.env$|\.sample|\.example',f) and not os.path.islink(f)]
+# a key we may replace: a secret, one line, long enough to be real, not baked in at build time, not kept out of the vault on purpose
+def ours(k,new,old,skip): return bool(SECRET.search(k)) and not re.match(r'NEXT_PUBLIC_|VITE_|EXPO_PUBLIC_',k) and k not in skip and len(new)>=12 and new!=old and not re.search(r'\\n|["\'$`\\]|-----',new+old)
+def containers():
+    try:
+        ids=run('docker','ps','-q').stdout.split(); return json.loads(run('docker','inspect',*ids).stdout) if ids else []
+    except (OSError,ValueError): return []
+def recreate(c):
+    l=c['Config']['Labels']; g=lambda k: l.get('com.docker.compose.'+k,''); d=g('project.working_dir'); e=g('project.environment_file').split(',')[0]
+    if not os.path.isfile(e): e=d+'/deploy.env'
+    cmd=['docker','compose','-p',g('project')]+[x for f in g('project.config_files').split(',') for x in('-f',f)]+(['--env-file',e] if os.path.isfile(e) else [])
+    if run(*cmd,'up','-d','--no-deps','--no-build',g('service'),cwd=d,env={**os.environ,'APP_IMAGE':c['Config']['Image']}).returncode: return False
+    for _ in range(80):
+        s=run('docker','inspect',c['Name'].lstrip('/'),'--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}').stdout.strip()
+        if s=='running healthy': return True
+        time.sleep(3)
+    return False
+def agent(q):
+    S=sites()
+    if 'vaults' not in q: return {'host':socket.gethostname(),'vaults':sorted({(e['VAULT'],e.get('VAULT_TEAM','')) for e in S.values()})}
+    fix=q['fix']; r={'files':[],'restarted':[],'held':[],'bad':[]}; stale_dirs=set()
+    for d,e in sorted(S.items()):
+        v=q['vaults'].get(e['VAULT']); n=os.path.basename(d); skip=set(e.get('VAULT_SKIP','').split())
+        if not v: continue
+        for f in envfiles(d):
+            try: t=open(f).read()
+            except OSError: r['bad'].append(f'{f}: cannot read it'); continue
+            have=parse(t); ch=[k for k in have if k in v and ours(k,v[k],have[k],skip)]
+            if not ch: continue
+            r['files'].append(f'{n}/{os.path.basename(f)}: {", ".join(ch)}'); stale_dirs.add(d)
+            if not fix: continue
+            try:
+                s=os.stat(f); own=lambda x: os.geteuid()==0 and os.chown(x,s.st_uid,s.st_gid); b=f+'.bak-sync-'+time.strftime('%Y%m%d%H%M%S')
+                for path,text in((b,t),(f+'.sync',LINE.sub(lambda m: m[0][:m.start(2)-m.start()]+v[m[1]] if m[1] in ch else m[0],t))):
+                    with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600),'w') as o: o.write(text)
+                    own(path)
+                os.chmod(f+'.sync',s.st_mode&0o777); os.replace(f+'.sync',f)
+            except OSError as x: r['bad'].append(f'{f}: {type(x).__name__}')
+        for c in containers():
+            if os.path.realpath(c['Config']['Labels'].get('com.docker.compose.project.working_dir') or '/')!=d: continue
+            env=dict(x.split('=',1) for x in c['Config'].get('Env') or [] if '=' in x); made=c['Created'][:19]
+            newer=[read(f) for f in envfiles(d) if time.strftime('%Y-%m-%dT%H:%M:%S',time.gmtime(os.path.getmtime(f)))>made]
+            old=[k for k in env if k in v and ours(k,v[k],env[k],skip) and any(x.get(k)==v[k] for x in newer)]
+            if not old: continue
+            name=c['Name'].lstrip('/'); what=f'{name}: {", ".join(sorted(old))}'
+            if n in q['hold']: r['held'].append(what)
+            elif not fix: r['restarted'].append(what)
+            elif recreate(c): r['restarted'].append(what)
+            else: r['bad'].append(f'{name}: did not come back healthy')
+    return r
+if '--agent' in sys.argv: print(json.dumps(agent(json.load(sys.stdin)))); sys.exit()
+if '-h' in sys.argv or '--help' in sys.argv: print(__doc__); sys.exit()
+import base64,tempfile
+from concurrent.futures import ThreadPoolExecutor as P
+os.umask(0o077); H=os.path.expanduser('~'); dry='--dry-run' in sys.argv
+try: CFG=json.load(open(os.environ.get('LOGICSRC_FLEET',H+'/.config/logicsrc/fleet.json')))
+except FileNotFoundError: sys.exit('~/.config/logicsrc/fleet.json is missing; start from fleet.example.json next to this program')
+prog="python3 -c \"import base64,sys;sys.argv.append('--agent');exec(base64.b64decode('"+base64.b64encode(open(os.path.realpath(__file__),'rb').read()).decode()+"').decode())\""
+jobs={'here':['bash','-c',prog]}; unseen=[]
+for b in CFG['boxes']:
+    if b['root'] in('root','sudon'): jobs[b['name']]=['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=12',*(b.get('ssh') or b['name']).split(),('sudo -n ' if b['root']=='sudon' else '')+prog]
+    else: unseen.append(b['name'])
+def ask(k,q,t):
+    try: return json.loads(subprocess.run(jobs[k],input=json.dumps(q),capture_output=True,text=True,timeout=t).stdout.strip().split('\n')[-1])
+    except Exception: return None
+print('Checking that every site has the keys from its vault...',flush=True); bad=[]
+with P(6) as p: L=dict(zip(jobs,p.map(lambda k: ask(k,{},90),jobs)))
+seen=set(); boxes=[]
+for k,v in L.items():
+    if v is None: bad.append(f'could not look at {k}')
+    elif v['host'] not in seen: seen.add(v['host']); boxes.append(k)  # the same machine can be in the list twice
+V={}; want=sorted({tuple(x) for k in boxes for x in L[k]['vaults']})
+with tempfile.TemporaryDirectory(dir='/dev/shm' if os.path.isdir('/dev/shm') else None) as d:
+    def pull(x):
+        n,team=x; pr,_,en=n.rpartition('--'); f=f'{d}/{n}'
+        for _ in range(3):
+            r=run('logicsrc','teams','pull',team or CFG['team'],pr,en,'--env',f)
+            if os.path.exists(f): return n,read(f)
+            if not r.returncode: return n,{}  # an empty vault
+        return n,None
+    with P(6) as p: V=dict(p.map(pull,want))
+bad+=[f'could not read the vault {n}' for n,v in V.items() if v is None]; held=[]; n=0
+for k in boxes:  # one machine at a time
+    r=ask(k,{'vaults':{x[0]:V[x[0]] for x in L[k]['vaults'] if V.get(x[0])},'fix':not dry,'hold':CFG.get('newkey',{}).get('do_not_restart',[])},3600)
+    if r is None: bad.append(f'{k}: stopped half way, run this again'); continue
+    for x in r['files']: n+=1; print(f'  {k}: {"OLD KEY in" if dry else "updated"} {x}',flush=True)
+    for x in r['restarted']: n+=1; print(f'  {k}: {"needs a restart:" if dry else "restarted"} {x}',flush=True)
+    held+=[f'{k}: {x}' for x in r['held']]; bad+=[f'{k}: {x}' for x in r['bad']]
+if not n: print('  nothing was behind')
+if held: print('\n  These still run an OLD key, because a restart locks their vault. Restart them when you can unlock it:'); [print('   -',x) for x in held]
+if bad: print('\n  PROBLEMS. Give this list to your helper:'); [print('   -',x) for x in bad]
+if unseen: print('  Not checked (needs a password): '+', '.join(unseen))
+sys.exit(1 if bad else 0)

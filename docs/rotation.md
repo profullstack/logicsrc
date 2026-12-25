@@ -547,6 +547,7 @@ These ship with the CLI as `logicsrc <word>`. They read your machines from `~/.c
 | command | what it does |
 | --- | --- |
 | `logicsrc rotate-keys [name]` | provider keys (npm, Telnyx, Stripe, GitHub, ...): skips keys that are already dead, replaces by itself what the provider's API can make (`--auto` does only those), and for the rest opens the page, says what to click and takes the paste at a hidden prompt. It tests the new key, writes vaults, sites, env files, services and GitHub secrets, restarts what uses it, and checks that the old key is dead. Stops and resumes. `logicsrc newkey` is the same |
+| `logicsrc key-sync` | makes every site on every machine use the keys that are in its vault: updates env files that are behind (workers too) and restarts only containers that still run an old key (`--dry-run` only looks). `rotate-keys` runs it at the end; `rotate-keys --sync` is the same |
 | `logicsrc setpw` | one password you choose, on every machine, KDE wallet, CoinPay and logicsrc |
 | `logicsrc box-passwords` | a new random password per machine (dry run without `--live`) |
 | `logicsrc ssh-rotate` | new SSH keys everywhere; old ones go only after every new one has logged in |

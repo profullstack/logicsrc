@@ -29,7 +29,7 @@ describe("logicsrc <word> -> logicsrc-<word>", () => {
     expect(findExternalCommand(["hello"], builtIn, ".:")).toBeUndefined();
   });
   it("finds the commands that ship with the CLI", () => {
-    for (const word of ["rotate-keys", "newkey", "setpw", "box-passwords", "ssh-rotate", "kde-wallet", "boxpw", "kids-kit"])
+    for (const word of ["rotate-keys", "newkey", "key-sync", "setpw", "box-passwords", "ssh-rotate", "kde-wallet", "boxpw", "kids-kit"])
       expect(findExternalCommand([word], new Set())?.file).toBe(join(BUNDLED_COMMANDS, `logicsrc-${word}`));
   });
   it("newkey stops when the key itself is typed as the name", () => {
