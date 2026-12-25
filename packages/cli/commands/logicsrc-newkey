@@ -11,7 +11,7 @@
 For each key: it opens the page and says what to click, you paste the new key (hidden), it checks that the key works, writes it to every
 vault, site, service and GitHub secret that has the old one, restarts what uses it, tells you which old key to delete, and then checks
 that the old one is really dead. A key that is already dead is skipped. Keys are never printed, put on a command line or logged."""
-import sys,os,re,json,glob,subprocess,getpass,tempfile,time,base64,hashlib,urllib.request,urllib.error
+import sys,os,re,json,glob,subprocess,getpass,tempfile,time,base64,hashlib,urllib.request,urllib.error,http.client
 from concurrent.futures import ThreadPoolExecutor as P
 os.umask(0o077); H=os.path.expanduser('~'); a=[x for x in sys.argv[1:] if not x.startswith('-')]; dry='--dry-run' in sys.argv; auto='--auto' in sys.argv
 if '-h' in sys.argv or '--help' in sys.argv: print(__doc__); sys.exit()
@@ -49,8 +49,10 @@ elif re.fullmatch(r'[A-Z][A-Z0-9_]+',a[0]): todo=[next((k for k,v in G.items() i
 else: print(__doc__); sys.exit(2)
 if not dry and not auto and not tty: sys.exit('run this yourself, in a terminal')
 def telnyx(m,path,k,b=None):
-    q=urllib.request.Request('https://api.telnyx.com/v2/api_keys'+path,data=None if b is None else json.dumps(b).encode(),headers={'authorization':B.format(k),'content-type':'application/json','user-agent':'logicsrc'},method=m)
-    t=urllib.request.urlopen(q,timeout=30).read(); return json.loads(t) if t.strip() else {}
+    c=http.client.HTTPSConnection('api.telnyx.com',timeout=30); c.request(m,'/v2/api_keys'+path,None if b is None else json.dumps(b),{'authorization':B.format(k),'content-type':'application/json','user-agent':'logicsrc'})
+    r=c.getresponse(); t=r.read()
+    if r.status>=300: raise RuntimeError(f'Telnyx answered {r.status}')
+    return json.loads(t) if t.strip() else {}
 def telnyx_new(old): return telnyx('POST','',old,{'tags':['logicsrc-'+time.strftime('%F')]})['data']['api_key']
 def telnyx_kill(old,new):
     ids=[x['id'] for x in telnyx('GET','?page%5Bsize%5D=100',new)['data'] if old.startswith(x['id'])]
