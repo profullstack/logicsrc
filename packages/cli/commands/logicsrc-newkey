@@ -6,6 +6,7 @@
                              run it again to go on where you stopped
   logicsrc rotate-keys --auto   only the ones it can replace alone; never asks anything
   logicsrc rotate-keys npm   one of them, or any KEY_NAME in your vaults
+  logicsrc rotate-keys --sync   make no new keys; only make every site use the keys that are in its vault (this also runs at the end)
   logicsrc rotate-keys --dry-run   what is left and where each key is used; changes nothing
 
 For each key: it opens the page and says what to click, you paste the new key (hidden), it checks that the key works, writes it to every
@@ -15,6 +16,8 @@ import sys,os,re,json,glob,subprocess,getpass,tempfile,time,base64,hashlib,urlli
 from concurrent.futures import ThreadPoolExecutor as P
 os.umask(0o077); H=os.path.expanduser('~'); a=[x for x in sys.argv[1:] if not x.startswith('-')]; dry='--dry-run' in sys.argv; auto='--auto' in sys.argv
 if '-h' in sys.argv or '--help' in sys.argv: print(__doc__); sys.exit()
+SYNC=[os.path.join(os.path.dirname(os.path.realpath(__file__)),'logicsrc-key-sync')]+(['--dry-run'] if dry else [])
+if '--sync' in sys.argv: sys.exit(subprocess.run(SYNC).returncode)
 def cap2(v): t=urllib.request.urlopen('https://2captcha.com/res.php?action=getbalance&json=1&key='+v,timeout=20).read().decode(); return False if 'KEY' in t else True
 def capsolver(v): return not json.loads(urllib.request.urlopen(urllib.request.Request('https://api.capsolver.com/getBalance',json.dumps({'clientKey':v}).encode(),{'content-type':'application/json'}),timeout=20).read()).get('errorId')
 # name: key names, page, what to click, what to do with the old one, how to test a key (url, header, value with {} for the key)
@@ -227,7 +230,10 @@ def one(name,n,total):
         fixed,_,blind=everywhere(old,v); print(f'  files and services: {len(fixed)} updated')
         with P(3) as p:
             for x in p.map(restart,sites): print('   ',x,flush=True); 'PROBLEM' in x and bad.append(x)
-        _,left,b2=everywhere(old); left=[x for x in left if not any(x.endswith('running container '+re.sub(r'[^a-z0-9]','',s)+'-app-1') for s in HOLD)]; blind=sorted(set(blind)|set(b2))
+        if any('running container' in x for x in everywhere(old)[1]): subprocess.run(SYNC)  # other machines and worker containers
+        _,left,b2=everywhere(old); held=[x for x in left if any(x.endswith('running container '+re.sub(r'[^a-z0-9]','',s)+'-app-1') for s in HOLD)]; left=[x for x in left if x not in held]
+        if held: print('\n  NOTE: these keep using the OLD key until you restart them (a restart locks their vault):'); [print('   -',x) for x in held]
+        blind=sorted(set(blind)|set(b2))
         if left or blind or bad:
             print('\n  NOT FINISHED. Do NOT delete the old key yet. Give this list to your helper:'); [print('   -',x) for x in bad+left+[f'could not look at {x}' for x in blind]]; res='left'; continue
         if name in AUTO:
@@ -247,5 +253,6 @@ for n,k in enumerate(todo,1):
     out[k]=one(k,n,len(todo))
     if out[k]=='quit': break
 left=[k for k in todo if out.get(k) not in('done','none')]
-print('\n'+'='*70); print('ALL DONE.' if not left and not dry else f'Still to do: {", ".join(left)}\nGo on any time with: logicsrc rotate-keys{"" if a[0]=="all" else " "+a[0]}')
+print('\n'+'='*70,flush=True); behind=subprocess.run(SYNC).returncode
+print('\n'+'='*70); print('ALL DONE.' if not left and not dry and not behind else f'Still to do: {", ".join(left+(["the problems above"] if behind else [])) or "nothing"}\nGo on any time with: logicsrc rotate-keys{"" if a[0]=="all" else " "+a[0]}')
 if a[0].lower()=='all' and LATER: print('Left out on purpose: '+', '.join(LATER))
