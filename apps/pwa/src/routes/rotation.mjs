@@ -205,7 +205,7 @@ function planTable(plan, selectable) {
   if (!plan.length) return `<p class="faint mono" style="font-size:.82rem">No secrets to rotate in this filter.</p>`;
   const row = (p) => {
     const how = p.method === "desktop" ? `desktop: ${p.recipe}${p.desktopMode && p.desktopMode !== "two-phase" ? ` (${p.desktopMode})` : ""}` : p.method === "provider" ? `provider: ${p.provider}` : p.method;
-    const pill = p.never ? `<span class="pill warn">never auto</span>` : p.automatic ? `<span class="pill on">auto</span>` : `<span class="pill">manual</span>`;
+    const pill = p.rotation === "off" ? `<span class="pill warn">off</span>` : p.never ? `<span class="pill warn">never auto</span>` : p.automatic ? `<span class="pill on">auto</span>` : `<span class="pill">manual</span>`;
     const details = [
       p.note ? `<p>${esc(p.note)}</p>` : "",
       p.disruptive ? `<p><b>Breaks:</b> ${esc(p.disruptive)}</p>` : "",
@@ -216,7 +216,7 @@ function planTable(plan, selectable) {
       p.hasEntry ? `<p class="faint">Has its own encrypted rotation entry: <code>logicsrc teams rotation</code> shows it.</p>` : ""
     ].join("");
     return `<tr>
-      ${selectable ? `<td><input type="checkbox" name="keys" value="${esc(p.key)}" aria-label="Rotate ${esc(p.key)}"${p.never ? " disabled" : ""}></td>` : ""}
+      ${selectable ? `<td><input type="checkbox" name="keys" value="${esc(p.key)}" aria-label="Rotate ${esc(p.key)}"${p.never || p.rotation === "off" ? " disabled" : ""}></td>` : ""}
       <td><details><summary><code>${esc(p.key)}</code></summary><div style="font-size:.84rem;padding:6px 0">${details}</div></details></td>
       <td class="mono" style="font-size:.78rem">${esc(how)}</td>
       <td>${pill}</td>

@@ -41,7 +41,7 @@ import { registerPasswdCommand } from "./passwd.js";
 import { refreshAccountTeamKeyCopy, teamKeyVaultAction } from "./team-key-command.js";
 import { sshAgentAction, sshListAction, sshPullAction, sshPushAction } from "./ssh.js";
 import { credentialsRotateAction } from "./rotate.js";
-import { teamsQueueDueAction, teamsRotateFromQueue, teamsRotateKeysAction, teamsRotationAction, teamsRotationApproveAction, teamsRotationSetAction } from "./rotate-keys.js";
+import { teamsQueueDueAction, teamsRotateFromQueue, teamsRotateKeysAction, teamsRotationAction, teamsRotationApproveAction, teamsRotationSetAction, teamsRotationSwitchAction } from "./rotate-keys.js";
 import { autoPqUpgrade, teamsAuditAction, teamsKeyImportAction, teamsPqUpgradeAction, teamsRekeyAction, teamsRotateIdentityAction } from "./hardening.js";
 import { teamsCleanAction } from "./vault-clean.js";
 import { boards, tasks } from "./fixtures.js";
@@ -945,6 +945,18 @@ Examples:
   .action((slug, project, env, key, options) =>
     teamsRotationSetAction(slug, project, env, key, { ...options, outputFormat: options.output as OutputFormat })
   );
+
+for (const state of ["on", "off"] as const) {
+  teams
+    .command(`rotation-${state}`)
+    .argument("<slug>", "Team slug")
+    .argument("<project>", "Project name")
+    .argument("<env>", "Environment name")
+    .argument("<keys...>", "Secret names")
+    .option("--format <format>", "table, json, or markdown", "table")
+    .description(state === "on" ? "Let these keys be rotated again (the default for every key)." : "Never rotate these keys until rotation-on. A value shared with other vaults is off there too.")
+    .action((slug, project, env, keys, options) => teamsRotationSwitchAction(slug, project, env, keys, state === "on", { format: options.format as OutputFormat }));
+}
 
 teams
   .command("rotate-keys")

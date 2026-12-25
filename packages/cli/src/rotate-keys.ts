@@ -22,7 +22,10 @@ import {
   isRotationEntry,
   parseRotationSpec,
   planRotations,
+  ROTATE_OFF_PREFIX,
+  ROTATE_OFF_VALUE,
   rotationEntryName,
+  switchedOff,
   type PlannedRotation,
   type RotationSpec
 } from "./rotation-catalog.js";
@@ -106,7 +109,7 @@ async function readEntrySpecs(team: Loaded): Promise<{ specs: Map<string, Rotati
   const specs = new Map<string, RotationSpec>();
   const invalid: string[] = [];
   for (const v of team.vaults) {
-    for (const s of v.secrets.filter((x) => isRotationEntry(x.name))) {
+    for (const s of v.secrets.filter((x) => isRotationEntry(x.name) && !x.name.startsWith(ROTATE_OFF_PREFIX))) {
       const key = s.name.slice(rotationEntryName("").length);
       try {
         specs.set(`${v.name}\u0000${key}`, parseRotationSpec(await readValue(team, v, s.name)));
@@ -126,7 +129,9 @@ async function buildPlan(slug: string, filter: RotationFilter): Promise<{ team: 
     .flatMap((v) => v.secrets.map((s) => ({ vault: v.name, key: s.name, fingerprint: s.fingerprint, updatedAt: s.updatedAt })));
   if (rows.length === 0) throw new Error(`No secrets match ${[slug, filter.project, filter.env].filter(Boolean).join("/")}.`);
   const wanted = filter.keys?.length ? new Set(filter.keys.map((k) => k.toUpperCase())) : null;
-  const plan = planRotations(rows, specs).filter((p) => !wanted || wanted.has(p.key.toUpperCase()));
+  // From the whole team: a value switched off in a vault outside the filter is off here too.
+  const off = switchedOff(team.vaults.flatMap((v) => v.secrets.map((s) => ({ vault: v.name, key: s.name, fingerprint: s.fingerprint }))));
+  const plan = planRotations(rows, specs, off).filter((p) => !wanted || wanted.has(p.key.toUpperCase()));
   return { team, plan, invalid };
 }
 
@@ -165,6 +170,7 @@ export async function teamsRotationAction(slug: string, filter: RotationFilter, 
       plan.map((p) => ({
         key: p.key,
         method: p.method,
+        rotation: p.rotation,
         auto: p.automatic ? "yes" : "no",
         family: p.spec?.family ?? "",
         owner: p.spec?.owner ?? "",
@@ -241,6 +247,37 @@ export async function teamsRotationSetAction(slug: string, project: string, env:
   await team.client.putSecrets(v.id, [{ name: entry, ...sealed, fingerprint: fingerprintValue(value) }], []);
   console.error(`Stored rotation instructions for ${key} in ${slug}/${name} (${entry}).`);
   print({ team: slug, vault: name, key, entry, spec }, options.outputFormat);
+}
+
+// ---- switch ----------------------------------------------------------------
+
+/** Turn rotation on or off for keys in one vault. On is the default, so "on" just removes the OFF entry. */
+export async function teamsRotationSwitchAction(slug: string, project: string, env: string, keys: string[], on: boolean, options: { format: OutputFormat }): Promise<void> {
+  const team = await loadTeam(slug);
+  const name = vaultName(project, env);
+  const v = team.vaults.find((x) => x.name === name);
+  if (!v) throw new Error(`Vault ${slug}/${name} not found, or you have no access.`);
+  const missing = keys.filter((k) => isRotationEntry(k) || !v.secrets.some((s) => s.name === k));
+  if (missing.length) throw new Error(`Not in ${name}: ${missing.join(", ")}. Nothing changed.`);
+  const entries = keys.map((k) => `${ROTATE_OFF_PREFIX}${k}`);
+  if (on) {
+    const present = entries.filter((e) => v.secrets.some((s) => s.name === e));
+    if (present.length) await team.client.putSecrets(v.id, [], present);
+  } else {
+    const dek = await team.dek(v);
+    const fingerprint = fingerprintValue(ROTATE_OFF_VALUE);
+    await team.client.putSecrets(v.id, await Promise.all(entries.map(async (e) => ({ name: e, ...(await encryptValue(ROTATE_OFF_VALUE, dek)), fingerprint }))), []);
+  }
+  // The value may still be off through another vault that holds it.
+  const elsewhere = on
+    ? keys.flatMap((k) =>
+        siblings(team, v.secrets.find((s) => s.name === k)!.fingerprint)
+          .filter((t) => (t.vault !== v || t.key !== k) && t.vault.secrets.some((s) => s.name === `${ROTATE_OFF_PREFIX}${t.key}`))
+          .map((t) => `${t.vault.name}:${t.key}`)
+      )
+    : [];
+  if (elsewhere.length) console.error(`Still off through the same value in: ${[...new Set(elsewhere)].join(", ")}`);
+  print(keys.map((key) => ({ vault: name, key, rotation: on ? "on" : "off" })), options.format);
 }
 
 // ---- rotate ----------------------------------------------------------------
@@ -702,6 +739,10 @@ export async function teamsRotateKeysAction(slug: string, filter: RotationFilter
     if (skippedNote) base.note = [base.note, skippedNote].filter(Boolean).join("; ");
     if (isIdentifier(p.key) && stdinValue === undefined) {
       results.push({ ...base, status: "skipped", error: "an OAuth client id is an identifier, not a secret: never rotated" });
+      continue;
+    }
+    if (stdinValue === undefined && p.rotation === "off") {
+      results.push({ ...base, status: "skipped", error: "rotation is switched off for this key" });
       continue;
     }
     if (stdinValue === undefined && !p.automatic) {

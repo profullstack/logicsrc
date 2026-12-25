@@ -67,6 +67,19 @@ new-value-command | logicsrc teams rotate-keys <team> <project> <env> --key NAME
 | `not-secret` | nothing: public config, dropped from the plan | n/a |
 | `identifier` | nothing: an OAuth client id (`*_CLIENT_ID`) is registered at the provider, not a secret | never |
 
+Every key has a rotation switch, **on by default**. Turn one off when it must not
+change, and back on later:
+
+```sh
+logicsrc teams rotation-off <team> <project> <env> <KEY...>
+logicsrc teams rotation-on  <team> <project> <env> <KEY...>
+```
+
+A key that is off is skipped by every run: by hand, weekly, queued and the 90-day
+policy. A value shared by several vaults is off everywhere if it is off in one.
+`logicsrc teams rotation` and the Rotation page show the switch. You can still
+store a value you changed yourself with `--set-from-stdin`.
+
 Each value can carry its own instructions in an encrypted companion entry,
 `__ROTATE__<KEY>`, set with `logicsrc teams rotation-set`. Entries override the
 built-in catalog, with two exceptions: an entry can never make a wallet,

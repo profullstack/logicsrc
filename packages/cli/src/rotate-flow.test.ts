@@ -16,7 +16,7 @@ import type { SiteOps } from "./propagate.js";
 const server = vi.hoisted(() => ({ client: null as any, identity: null as any }));
 vi.mock("./teams.js", async (orig) => ({ ...(await orig<typeof import("./teams.js")>()), authedClient: () => ({ client: server.client, identity: server.identity }) }));
 
-const { teamsRotateKeysAction } = await import("./rotate-keys.js");
+const { teamsRotateKeysAction, teamsRotationSwitchAction } = await import("./rotate-keys.js");
 
 interface Row {
   name: string;
@@ -42,7 +42,8 @@ async function makeTeam(vaults: Record<string, Record<string, string>>) {
     listVaults: async () => ({ vaults: [...store.keys()].map((n) => ({ id: n, name: n, hasAccess: true })) }),
     listSecrets: async (id: string) => ({ secrets: store.get(id)!.map((r) => ({ ...r })) }),
     getMyGrant: async () => ({ wrappedDek: wrapped }),
-    putSecrets: async (id: string, upserts: Row[]) => {
+    putSecrets: async (id: string, upserts: Row[], deletes: string[] = []) => {
+      store.set(id, store.get(id)!.filter((r) => !deletes.includes(r.name)));
       const rows = store.get(id)!;
       for (const u of upserts) {
         const i = rows.findIndex((r) => r.name === u.name);
@@ -240,5 +241,22 @@ describe("rotate-keys two-phase flow", () => {
     expect(r!.status).toBe("skipped");
     expect(calls).toEqual([]);
     expect(await team.read("c--prod", "COINPAY_CLIENT_ID")).toBe("cp_live_0123456789abcdef");
+  });
+});
+
+describe("rotation switch", () => {
+  it("is on by default, off skips the value in every vault, on restores it", async () => {
+    const team = await makeTeam({ "a--prod": { CRON_SECRET: OLD }, "b--prod": { CRON_SECRET: OLD } });
+    const run = async () => (await teamsRotateKeysAction("acme", { project: "a" }, { ...quiet, approve: true })).map((r) => [r.status, r.error]);
+    await teamsRotationSwitchAction("acme", "b", "prod", ["CRON_SECRET"], false, quiet);
+    expect(await run()).toEqual([["skipped", "rotation is switched off for this key"]]);
+    expect(await team.read("a--prod", "CRON_SECRET")).toBe(OLD);
+    await teamsRotationSwitchAction("acme", "b", "prod", ["CRON_SECRET"], true, quiet);
+    expect((await run())[0]![0]).toBe("rotated");
+    expect(await team.read("a--prod", "CRON_SECRET")).not.toBe(OLD);
+  });
+  it("refuses a key that is not in the vault", async () => {
+    await makeTeam({ "a--prod": { CRON_SECRET: OLD } });
+    await expect(teamsRotationSwitchAction("acme", "a", "prod", ["NOPE"], false, quiet)).rejects.toThrow("Not in a--prod");
   });
 });
