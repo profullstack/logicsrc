@@ -969,6 +969,7 @@ teams
   .option("--propagate [root]", "also rewrite, restart and health-check the sites holding the old value (default root ~/www); rolls back on failure")
   .option("--scheduled", "unattended mode: only non-disruptive random secrets and two-phase provider rotators with known consumers")
   .option("--include-disruptive", "with --scheduled: also keys that sign users out or have no overlap window (sessions, webhook secrets, database passwords); use --key to choose. For after an incident")
+  .option("--allow-down", "sites already down do not block a rotation: their env files get the new value, they are not restarted")
   .option("--max <n>", "stop after n live rotations")
   .option("--exclude-site <sites>", "never rewrite or restart these sites; a value they hold is skipped (comma-separated or repeated)", collectList)
   .option("--max-sites <n>", "with --scheduled: skip values read by more than n sites (default 5)")
@@ -1050,6 +1051,7 @@ After rotating: redeploy the consumers, install new SSH public keys, revoke the 
       propagate: options.propagate === undefined ? undefined : options.propagate === true ? join(homedir(), "www") : String(options.propagate),
       scheduled: Boolean(options.scheduled),
       includeDisruptive: Boolean(options.includeDisruptive),
+      allowDown: Boolean(options.allowDown),
       max: options.max === undefined ? undefined : Number(options.max),
       report: options.report,
       excludeSites: options.excludeSite,

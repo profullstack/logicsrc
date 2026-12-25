@@ -152,7 +152,7 @@
     },
     "packages/cli": {
       "name": "@logicsrc/cli",
-      "version": "0.24.1",
+      "version": "0.24.2",
       "bin": {
         "logicsrc": "./dist/index.js",
       },
