@@ -294,6 +294,8 @@ export interface RotateKeysOptions {
   max?: number;
   /** Write the JSON results (never values) to this file as well. */
   report?: string;
+  /** With scheduled: also rotate keys that sign users out or have no overlap (after an incident). */
+  includeDisruptive?: boolean;
   /** Sites never rewritten or restarted: a value they hold is skipped. */
   excludeSites?: string[];
   /** Unattended mode: skip values read by more sites than this (default 5). */
@@ -452,11 +454,11 @@ async function readStdin(): Promise<string> {
 }
 
 /** Why the unattended job leaves this one to a person, or null when it may rotate it. */
-export function scheduledBlock(p: PlannedRotation, ctx: { desktop?: string } = {}): string | null {
+export function scheduledBlock(p: PlannedRotation, ctx: { desktop?: string; includeDisruptive?: boolean } = {}): string | null {
   const spec = p.spec;
   if (!spec || !p.automatic) return "needs a person";
   if (spec.never) return "never automated";
-  if (spec.disruptive) return `disruptive: ${spec.disruptive}`;
+  if (spec.disruptive && !ctx.includeDisruptive) return `disruptive: ${spec.disruptive}`;
   if (spec.method === "random") return null;
   if (spec.method === "desktop") {
     const r = DESKTOP_RECIPES[spec.recipe ?? ""];
@@ -467,7 +469,7 @@ export function scheduledBlock(p: PlannedRotation, ctx: { desktop?: string } = {
   if (spec.method === "provider") {
     const r = ROTATORS[spec.provider ?? ""];
     if (!r) return `unknown rotator ${spec.provider}`;
-    return r.overlap ? null : `${r.title} has no overlap window`;
+    return r.overlap || ctx.includeDisruptive ? null : `${r.title} has no overlap window`;
   }
   return `${spec.method} needs a person (public key install / command review)`;
 }
@@ -764,7 +766,7 @@ export async function teamsRotateKeysAction(slug: string, filter: RotationFilter
       continue;
     }
     if (options.scheduled && stdinValue === undefined) {
-      const why = scheduledBlock(p, { desktop: host });
+      const why = scheduledBlock(p, { desktop: host, includeDisruptive: options.includeDisruptive });
       if (why) {
         results.push({ ...base, status: "skipped", error: why });
         continue;
