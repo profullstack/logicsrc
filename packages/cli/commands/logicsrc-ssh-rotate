@@ -37,7 +37,7 @@ say('reachable:',', '.join(h for h in H if R[h]));
 if down: die('not reachable: '+', '.join(down)+' (fix it, or --skip '+','.join(down)+')')
 if not go: say('would rotate:',', '.join(f'{h}:{"+".join(H[h]["keys"])}' for h in M)); sys.exit(0)
 if '--lockdown' in sys.argv:
-    ob=open(HOME+'/.ssh/id_ed25519.pub').read().split()[1].replace('+','\\+')
+    ob=__import__('pathlib').Path.home().joinpath('.ssh','id_ed25519.pub').read_text().split()[1].replace('+','\\+')
     lk=f'''umask 077; f=~/.ssh/authorized_keys; cp -p $f $f.bak-lockdown; sed -E '/^#|^$|command=|{ob.replace("/","[/]")}|{F0.get('keep_keys','github-actions')}/!s/^/#LOCK /' $f > $f.new && [ -s $f.new ] && chmod 600 $f.new && mv $f.new $f && echo "locked $(grep -c '^#LOCK ' $f)"
 me=$(ps -o ppid= -p $$ | tr -d ' '); for p in $(pgrep -u $(id -u) -f 'sshd-session: .*(@|$)' 2>/dev/null); do a=$(ps -o ppid= -p $p | tr -d ' '); [ $p = $me ] && continue; pstree -p $p 2>/dev/null | grep -qE "\\($$\\)|tmux|mosh" && continue; [ "$LOCKKILL" = 1 ] && kill $p; done; true'''
     K=each(lambda h:run(h,('LOCKKILL=1\n' if not H[h].get('local') and not H[h].get('keep_sessions') else '')+lk)[1].strip().split('\n')[-1],list(H)); say('LOCKED DOWN:',', '.join(f'{h} ({v})' for h,v in K.items()))
