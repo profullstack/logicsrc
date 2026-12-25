@@ -317,8 +317,8 @@ async function coinpayBusiness(ctx: RotatorContext, match: (b: any) => boolean):
 /**
  * CoinPay business API keys. A business has one legacy key (businesses.api_key)
  * and any number of scoped keys (business_api_keys, cp_live_ + 8 char prefix).
- * Rotation always mints a scoped key with the old key's scopes ("*" for the
- * legacy key) so old and new work side by side; revoking the old one means
+ * Rotation always mints a scoped key with the old key's scopes (all of them for
+ * the legacy key) so old and new work side by side; revoking the old one means
  * DELETE for a scoped key, or regenerating the legacy slot (its new value is
  * thrown away unread) for the legacy key.
  */
@@ -331,6 +331,13 @@ const IDENTIFIER_REFUSAL = "an OAuth client id is an identifier registered at Co
 
 function refuseIdentifier(ctx: Pick<RotatorContext, "key">): void {
   if (isIdentifier(ctx.key)) throw new RotatorError(IDENTIFIER_REFUSAL);
+}
+
+/** Every scope CoinPay grants a key. It refuses "*" on new keys, so a legacy (or old wildcard) key becomes this list. */
+export const COINPAY_KEY_SCOPES = ["payments:create", "payments:read", "payments:refund", "payouts:create", "wallet:read"];
+
+function explicitScopes(scopes?: string[]): string[] {
+  return scopes?.length && !scopes.includes("*") ? scopes : COINPAY_KEY_SCOPES;
 }
 
 export const coinpayApiKeyRotator: ProviderRotator = {
@@ -371,7 +378,7 @@ export const coinpayApiKeyRotator: ProviderRotator = {
     const name = `logicsrc ${ctx.key.toLowerCase()} ${day(ctx.now)}`;
     const created = await sessionCall(ctx, `${base}/api/businesses/${business.id}/api-keys`, {
       method: "POST",
-      body: JSON.stringify({ name, scopes: scoped?.scopes?.length ? scoped.scopes : ["*"] })
+      body: JSON.stringify({ name, scopes: explicitScopes(scoped?.scopes) })
     });
     if (created.status !== 201 && created.status !== 200) fail("CoinPay create scoped key", created);
     const value = String(created.body?.apiKey ?? "");

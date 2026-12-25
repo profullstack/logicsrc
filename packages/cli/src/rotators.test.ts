@@ -2,6 +2,7 @@ import { createHash, createHmac, pbkdf2Sync } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   cloudflareTokenRotator,
+  COINPAY_KEY_SCOPES,
   coinpayApiKeyRotator,
   coinpayLoginError,
   coinpayWebhookSecretRotator,
@@ -147,6 +148,7 @@ describe("coinpay", () => {
       }
       if (auth !== state.session) return { status: 401 };
       if (p === "/api/businesses/b1/api-keys" && m === "POST") {
+        if (!body.scopes?.length || body.scopes.includes("*")) return { status: 400, body: { error: "At least one valid scope is required" } };
         const id = `k${state.scoped.size + 1}`;
         state.scoped.set(id, { id, raw: `cp_live_scoped${id}BBBBBBBBBB`, scopes: body.scopes, prefix: `cp_live_scoped${id}`.slice(0, 16) });
         return { status: 201, body: { success: true, apiKey: state.scoped.get(id).raw, key: { id } } };
@@ -172,13 +174,13 @@ describe("coinpay", () => {
   }
   const env = { COINPAY_ROTATE_URL: "https://coinpay.test", COINPAY_ROTATE_EMAIL: "o@x", COINPAY_ROTATE_PASSWORD: "pw" };
 
-  it("legacy key: mints a wildcard scoped key, old key still works until revokeOld regenerates the legacy slot", async () => {
+  it("legacy key: mints a key with every scope, old key still works until revokeOld regenerates the legacy slot", async () => {
     const { state, fetch } = coinpay();
     const c = ctx({ key: "COINPAY_API_KEY", oldValue: legacy, fetch, env });
     expect(await coinpayApiKeyRotator.preflight(c)).toBeNull();
     const minted = await coinpayApiKeyRotator.mint(c);
     expect(minted.value).toBe("cp_live_scopedk1BBBBBBBBBB");
-    expect(state.scoped.get("k1").scopes).toEqual(["*"]);
+    expect(state.scoped.get("k1").scopes).toEqual(COINPAY_KEY_SCOPES);
     expect(state.legacy).toBe(legacy);
     await minted.revokeOld();
     expect(state.legacy).not.toBe(legacy);
@@ -189,7 +191,7 @@ describe("coinpay", () => {
     const { state, fetch } = coinpay();
     const first = await coinpayApiKeyRotator.mint(ctx({ key: "COINPAY_API_KEY", oldValue: legacy, fetch, env }));
     const second = await coinpayApiKeyRotator.mint(ctx({ key: "COINPAY_API_KEY", oldValue: first.value, fetch, env }));
-    expect(state.scoped.get("k2").scopes).toEqual(["*"]);
+    expect(state.scoped.get("k2").scopes).toEqual(COINPAY_KEY_SCOPES);
     await second.revokeOld();
     expect(state.scoped.get("k1").revoked_at).toBe("now");
     await second.rollback();
