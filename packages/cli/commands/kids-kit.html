@@ -1,0 +1,36 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>For you</title>
+<style>
+body{font:18px/1.55 system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:1.5rem;color:#1c2b26;background:#f6f4ed}
+h1{font-size:2rem;margin:.5rem 0}h2{margin:2.2rem 0 .6rem;font-size:1.4rem}
+input{font:inherit;padding:.8rem;width:100%;box-sizing:border-box;border:2px solid #6b7268;border-radius:8px;background:#fff;color:inherit}
+button{font:inherit;padding:.55rem 1rem;border:0;border-radius:8px;background:#b5401f;color:#fff;cursor:pointer}button.s{background:#e6ebdc;color:#1c2b26;padding:.3rem .7rem;font-size:.95rem;margin-left:.3rem}
+.card{background:#fff;border-radius:10px;padding:1rem 1.2rem;margin:.7rem 0}.row{display:flex;flex-wrap:wrap;align-items:center;gap:.3rem;padding:.45rem 0;border-top:1px solid #e6ebdc}.row b{flex:1 1 12rem;overflow-wrap:anywhere;font-weight:600}
+code{font-size:.95rem;overflow-wrap:anywhere;white-space:pre-wrap;flex-basis:100%}.warn{border-left:5px solid #b5401f}ol li{margin:.6rem 0}#msg{color:#b5401f;min-height:1.6rem}[hidden]{display:none!important}
+@media print{button,#find{display:none}}
+</style>
+<main id="lock"><h1>This is for you.</h1><p>Type the passphrase you were given, then press Open. Spaces and spelling matter. CAPITAL letters do not.</p>
+<form id="f"><input id="p" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Passphrase" autofocus><p><button>Open</button></p></form><p id="msg" role="alert"></p>
+<p>This works without the internet. Nothing you type leaves this computer. You can try as often as you like.</p></main>
+<main id="kit" hidden></main>
+<script>
+const SEALED=/*SEALED*/null;
+const un=t=>Uint8Array.from(atob(t),c=>c.charCodeAt(0)),el=(t,x,c)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;if(c)e.className=c;return e};
+const norm=p=>p.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' ');
+async function unseal(p){const b=await crypto.subtle.importKey('raw',new TextEncoder().encode(norm(p)),'PBKDF2',false,['deriveKey']);
+const k=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:un(SEALED.salt),iterations:SEALED.iter},b,{name:'AES-GCM',length:256},false,['decrypt']);
+return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:un(SEALED.iv)},k,un(SEALED.ct))))}
+function secret(n,v){const r=el('div',null,'row');r.append(el('b',n));const c=el('code',v);c.hidden=true;const s=el('button','Show','s');s.onclick=()=>{c.hidden=!c.hidden;s.textContent=c.hidden?'Show':'Hide'};
+const y=el('button','Copy','s');y.onclick=async()=>{try{await navigator.clipboard.writeText(v);y.textContent='Copied'}catch{c.hidden=false;s.textContent='Hide';getSelection().selectAllChildren(c);y.textContent='Press Ctrl+C'}setTimeout(()=>y.textContent='Copy',2500)};r.append(s,y,c);r.dataset.t=(n).toLowerCase();return r}
+function show(d){const k=document.getElementById('kit');k.replaceChildren(el('h1',d.title));k.append(el('p','Made on '+d.made+'. Take your time. Nothing here disappears.'));
+if(d.letter)k.append(el('div',d.letter,'card'));
+const w=el('div',null,'card warn');w.append(el('b','Three rules'));const u=el('ul');for(const t of d.rules)u.append(el('li',t));w.append(u);k.append(w);
+k.append(el('h2','What to do, in this order'));const o=el('ol');for(const t of d.steps)o.append(el('li',t));k.append(o);
+const q=el('input');q.id='find';q.placeholder='Search everything, for example: bank, email, phone';q.setAttribute('aria-label','Search');k.append(el('h2','Everything'),q);
+for(const s of d.sections){if(!s.items.length)continue;const c=el('section',null,'card');c.append(el('h2',s.name));if(s.about)c.append(el('p',s.about));for(const[n,v]of s.items)c.append(secret(n,v));c.dataset.s=s.name.toLowerCase();k.append(c)}
+q.oninput=()=>{const t=q.value.trim().toLowerCase();for(const c of k.querySelectorAll('section')){let n=0;for(const r of c.querySelectorAll('.row')){const y=!t||r.dataset.t.includes(t)||c.dataset.s.includes(t);r.hidden=!y;n+=y}c.hidden=!n}};
+document.getElementById('lock').hidden=true;k.hidden=false;scrollTo(0,0)}
+document.getElementById('f').onsubmit=async e=>{e.preventDefault();const m=document.getElementById('msg');m.textContent='Opening, this takes a few seconds...';
+try{show(await unseal(document.getElementById('p').value))}catch{m.textContent='That is not the passphrase. Check the spelling and the spaces, then try again.'}};
+</script></html>

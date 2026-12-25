@@ -1,0 +1,37 @@
+#!/bin/bash
+# logicsrc setpw [machine|coinpay|logicsrc ...]: ONE password everywhere. You type it once; it becomes the login and root password on every
+# machine in ~/.config/logicsrc/fleet.json, the KDE wallet password on KDE laptops, your CoinPay login and your logicsrc vault + keyring
+# password. Rotate: run it again. A machine that is off keeps its old password: run `logicsrc setpw <machine>` when it is back.
+# Typed hidden, never on a command line, never written to a script. SSH stays key-only.
+case "${1:-}" in -h|--help) sed -n '2,5p' "$0"; exit 0;; esac
+[ -t 0 ] || { echo "run this in a terminal"; exit 1; }
+export PATH="$(dirname "$(readlink -f "$0")"):$PATH"; TEAM=$(logicsrc-boxes --get team) || exit 1; VP=$(logicsrc-boxes --get vault.project); VE=$(logicsrc-boxes --get vault.env)
+[ $# -gt 0 ] || set -- $(logicsrc-boxes | cut -d'|' -f1) coinpay logicsrc
+umask 077; d=$(mktemp -d ~/.boxpw.XXXXXX); trap 'stty echo; find "$d" -type f -exec shred -u {} \; ; rmdir "$d"' EXIT
+val() { grep "^$1=" "$d/e" | head -1 | cut -d= -f2- | sed -E "s/^[\"']//; s/[\"']\$//"; }
+read -rsp "New password for everything: " p; echo; read -rsp "Same again: " q; echo
+[ "$p" = "$q" ] || { echo "they do not match, nothing changed"; exit 1; }
+case $p in "") echo "nothing typed, nothing changed"; exit 1;; *\"*|" "*|*" "|\'*|*\') echo 'leave out the double quote ("), and do not start or end with a space or a quote; nothing changed'; exit 1;; esac
+logicsrc teams pull "$TEAM" "$VP" "$VE" --env "$d/e" >/dev/null 2>&1 || { echo "vault not readable, nothing changed"; exit 1; }
+lk=$(logicsrc-boxes --get leaked_key 2>/dev/null); if [ -n "$lk" ] && [ "$p" = "$(val "$lk")" ]; then read -rp "that is a password that leaked. Use it anyway? [y/N] " a; [ "$a" = y ] || { echo "nothing changed"; exit 1; }; fi
+failed=
+for h in "$@"; do
+  if [ "$h" = coinpay ]; then logicsrc-boxes --get coinpay.url >/dev/null 2>&1 || continue
+    [ -n "${COINPAY_LOGIN:-}" ] || read -rp "coinpay: your CoinPay login email: " COINPAY_LOGIN; export COINPAY_LOGIN
+    printf 'coinpay: '; logicsrc-coinpay-passwd <<<"$p" || failed+=" coinpay"; continue; fi
+  if [ "$h" = logicsrc ]; then # the old password is never needed: already this one, or a reset by email
+    if logicsrc vault unlock --persist --password-stdin <<<"$p" >/dev/null 2>&1; then echo "logicsrc: already has this password"
+    else echo; echo "logicsrc: type the code from the email it sends you, then sign in to CoinPay in the browser when it asks."
+      LOGICSRC_NEW_PASSWORD="$p" logicsrc passwd --email && echo "logicsrc: done" || { echo "logicsrc: FAILED, still the old password"; failed+=" logicsrc"; continue; }; fi
+    logicsrc vault unlock --persist --password-stdin <<<"$p" >/dev/null 2>&1; logicsrc teams key --save-to-vault || echo "  (the team key was not saved in the vault; run: logicsrc teams key --save-to-vault)"; logicsrc vault lock >/dev/null 2>&1; continue; fi
+  row=$(logicsrc-boxes | grep -F -- "$h|" | head -1); IFS='|' read -r n U K how _ sa w <<<"$row"; [ "$n" = "$h" ] || { echo "$h: not in fleet.json"; failed+=" $h"; continue; }
+  UK=${K}_${U^^}_PASSWORD; printf '%s=%s\n' "$UK" "$p" > "$d/n"; [ "$how" = mac ] || printf '%s=%s\n' "${K}_ROOT_PASSWORD" "$p" >> "$d/n"
+  s="id $U >/dev/null 2>&1 && printf '%s\\n' '$U:'\"\$P\" | chpasswd; printf '%s\\n' root:\"\$P\" | chpasswd && echo changed"; sc() { printf 'P=%q\n' "$p"; echo "$s"; }
+  case $how in mac) R=$( { val "$UK"; printf '%s\n' "$p"; } | logicsrc-mac-setpw $sa 2>&1);; root) R=$(sc | ssh -T -o LogLevel=ERROR $sa 'bash -s' 2>&1);;
+    sudon) R=$(sc | ssh -T -o LogLevel=ERROR $sa 'sudo -n bash -s' 2>&1);; *) R=$(sc | logicsrc-boxsudo "$h" "$UK" 2>&1);; esac
+  if grep -q changed <<<"$R"; then logicsrc teams push "$TEAM" "$VP" "$VE" --env "$d/n" >/dev/null 2>&1 && echo "$h: done" || { echo "$h: changed, but NOT saved in logicsrc"; failed+=" $h"; }
+    # The KDE wallet opens by itself only while it has the login password.
+    if [ "$w" = wallet ]; then printf '  wallet '; { val "$UK"; printf '%s\n' "$p"; } | logicsrc-kde-wallet rekey "$h" || echo "  If it keeps asking for a password you do not know: logicsrc kde-wallet reset $h"; fi
+  else echo "$h: FAILED, still the old password"; failed+=" $h"; fi
+done
+[ -z "$failed" ] && echo "ALL DONE: one password everywhere" || echo "NOT changed:$failed. When fixed or switched on, run this with the same password: logicsrc setpw$failed"

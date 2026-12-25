@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""logicsrc wallet: keep a KDE laptop's wallet locked with its LOGIN password, so it opens by itself.
+
+  logicsrc kde-wallet status [host...]        is there a wallet, how is it locked, does the login password open it
+  logicsrc kde-wallet rekey  <host>           after a login password change: re-lock the wallet, contents kept
+  logicsrc kde-wallet reset  <host>           password lost: archive the wallet, start an empty one
+
+rekey reads two lines on stdin: the OLD login password, then the NEW one (the rotators do this).
+rekey never discards anything: a wallet the old password does not open is left alone and reported.
+reset moves the old files to ~/.local/share/kwalletd/archive-<time>/ and deletes nothing; it reads
+the login password from logicsrc (the vault named in fleet.json) and proves it with sudo first.
+Passwords travel on stdin only. Machines: those with "kde_wallet": true in fleet.json.
+
+Why: setpw and box-passwords change the login password, and the wallet stays locked with the
+old one. A wallet locked with a lost GPG key ends up the same way."""
+import os, subprocess, sys, tempfile
+import json
+CFG = json.load(open(os.environ.get("LOGICSRC_FLEET", os.path.expanduser("~/.config/logicsrc/fleet.json"))))
+HOSTS = {b["name"]: f"{b['key']}_{b['user'].upper()}_PASSWORD" for b in CFG["boxes"] if b.get("kde_wallet")}
+
+BOX = r'''
+import ctypes, ctypes.util, glob, hashlib, os, shutil, signal, socket, struct, subprocess, sys, time
+mode, pws = sys.argv[1], sys.stdin.read().split("\n")
+D = os.path.expanduser("~/.local/share/kwalletd/"); W = D + "kdewallet.kwl"; S = D + "kdewallet.salt"
+def out(*a): print(*a, flush=True)
+def die(m): out("FAILED:", m); sys.exit(1)
+if not shutil.which("ksecretd"): out("no KDE wallet here"); sys.exit(0)
+g = ctypes.CDLL(ctypes.util.find_library("gcrypt") or "libgcrypt.so.20"); g.gcry_check_version.restype = ctypes.c_char_p
+g.gcry_check_version(None); g.gcry_control(38, 0)
+def blowfish(key, data, enc):  # CBC, zero IV: what KWallet writes (cipher 3)
+    h = ctypes.c_void_p()
+    if g.gcry_cipher_open(ctypes.byref(h), 4, 3, 0): die("libgcrypt has no Blowfish")
+    if g.gcry_cipher_setkey(h, key, ctypes.c_size_t(len(key))): die("libgcrypt refused the key")
+    g.gcry_cipher_setiv(h, b"\0" * 8, ctypes.c_size_t(8)); b = ctypes.create_string_buffer(len(data))
+    r = (g.gcry_cipher_encrypt if enc else g.gcry_cipher_decrypt)(h, b, ctypes.c_size_t(len(data)), data, ctypes.c_size_t(len(data)))
+    g.gcry_cipher_close(h)
+    if r: die("cipher error")
+    return b.raw
+def key(pw): return hashlib.pbkdf2_hmac("sha512", pw.encode(), open(S, "rb").read(), 50000, 56)
+def split(b):
+    o = 16; n = struct.unpack(">I", b[o:o+4])[0]; o += 4
+    for _ in range(n): o += 16; c = struct.unpack(">I", b[o:o+4])[0]; o += 4 + 16 * c
+    return b[:o], b[o:]
+def kind(b): return {0: "old Blowfish", 2: "GPG key", 3: "password"}.get(b[14], "unknown") if b[:7] == b"KWALLET" else "not a wallet"
+def opens(b, pw):
+    """The decrypted contents when pw is right, else None. KWallet's checksum is not real SHA-1, so the
+    check is the contents: they must parse, and the folder names must match the MD5s in the header."""
+    if kind(b) != "password": return None
+    head, enc = split(b); y = blowfish(key(pw), enc, 0); z = struct.unpack(">I", y[8:12])[0]
+    if not 0 < len(y) - 32 - z <= 8: return None
+    want, o = [], 20
+    for _ in range(struct.unpack(">I", head[16:20])[0]):
+        c = struct.unpack(">I", head[o+16:o+20])[0]; want.append((head[o:o+16], c)); o += 20 + 16 * c
+    d, o, got = y[12:12+z], 0, []
+    def u32():
+        nonlocal o
+        o += 4; return struct.unpack(">I", d[o-4:o])[0]
+    def text():
+        nonlocal o
+        n = u32(); n = 0 if n == 0xffffffff else n; o += n
+        return d[o-n:o]
+    try:
+        while o < z:
+            name, n = text().decode("utf-16-be"), u32(); got.append((hashlib.md5(name.encode()).digest(), n))
+            for _ in range(n): text(); u32(); text()
+    except (struct.error, UnicodeError): return None
+    return y if o == z and got == want else None
+def pids(*names):
+    r = []
+    for p in glob.glob("/proc/[0-9]*"):
+        try:
+            if os.stat(p).st_uid == os.getuid() and os.path.basename(open(p + "/cmdline").read().split("\0")[0]) in names: r.append(int(p[6:]))
+        except OSError: pass
+    return r
+def stop():
+    # ksecretd keeps the wallet and its old key in memory and would write them back.
+    for p in pids("ksecretd", "kwalletd6"):
+        try: os.kill(p, signal.SIGTERM)
+        except OSError: pass
+    for _ in range(30):
+        if not pids("ksecretd", "kwalletd6"): return
+        time.sleep(.2)
+    for p in pids("ksecretd", "kwalletd6"): os.kill(p, signal.SIGKILL)
+    time.sleep(.5)
+def start(pw):
+    """Hand ksecretd the login key the way pam_kwallet does, so nobody has to log out."""
+    sh = pids("plasmashell")
+    if not sh: out("nobody is logged in to KDE; the wallet opens at the next login"); return True
+    env = dict(x.split("=", 1) for x in open(f"/proc/{sh[0]}/environ").read().split("\0") if "=" in x)
+    r, w = os.pipe(); path = f"/run/user/{os.getuid()}/logicsrc-kde-wallet.sock"
+    if os.path.exists(path): os.unlink(path)
+    s = socket.socket(socket.AF_UNIX); s.bind(path); os.chmod(path, 0o600); s.listen(5)
+    subprocess.Popen(["ksecretd", "--pam-login", str(r), str(s.fileno())], pass_fds=(r, s.fileno()), env=env, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(r); os.write(w, key(pw)); os.close(w)
+    c = socket.socket(socket.AF_UNIX); c.connect(path)
+    c.sendall("".join(f"{k}={v}\n" for k, v in env.items() if "\n" not in v).encode()); c.close(); s.close(); os.unlink(path)
+    q = ["gdbus", "call", "--session", "--timeout", "10", "-d", "org.kde.kwalletd6", "-o", "/modules/kwalletd6", "-m", "org.kde.KWallet.isOpen", "kdewallet"]
+    for _ in range(20):
+        time.sleep(.5)
+        if "true" in subprocess.run(q, env=env, capture_output=True, text=True).stdout: return True
+    return False
+def archive(copy):
+    a = D + "archive-" + time.strftime("%Y%m%dT%H%M%S") + "/"; os.makedirs(a, 0o700)
+    for f in glob.glob(D + "*.kwl") + glob.glob(D + "*_attributes.json") + glob.glob(D + "*.salt"):
+        # The salt stays: pam_kwallet and the new wallet use it.
+        (shutil.copy2 if copy or f.endswith(".salt") else shutil.move)(f, a)
+    return a
+
+b = open(W, "rb").read() if os.path.exists(W) else b""
+if mode == "status":
+    if not b: out("no wallet yet; one is made at the next login"); sys.exit(0)
+    k = kind(b); out(f"wallet locked with: {k}" + ("" if k != "password" else ", login password opens it: " + ("yes" if opens(b, pws[0]) else "NO")))
+    for f in sorted(glob.glob(D + "*/kdewallet.kwl")):
+        S = os.path.join(os.path.dirname(f), "kdewallet.salt"); o = open(f, "rb").read()
+        if os.path.exists(S): out("  set aside:", f[len(D):], "|", kind(o), "| opens with a saved password:", "yes" if any(opens(o, p) for p in pws if p) else "no")
+elif mode == "rekey":
+    if not b: out("no wallet to re-lock"); sys.exit(0)
+    old, new = pws[0], pws[1]
+    if opens(b, new): out("already locked with the new password"); sys.exit(0)
+    if not opens(b, old): die(f"the old login password does not open the wallet (locked with: {kind(b)}). Nothing changed; logicsrc kde-wallet reset starts a new one")
+    stop(); b = open(W, "rb").read(); y = opens(b, old) or die("the wallet changed while it was being re-locked")
+    a = archive(True); n = split(b)[0] + blowfish(key(new), y, 1)
+    if opens(n, new) != y: die("check of the re-locked wallet failed; nothing changed")
+    open(W + ".new", "wb").write(n); os.chmod(W + ".new", 0o600); os.replace(W + ".new", W)
+    out("wallet re-locked with the new password, contents kept;", "open now" if start(new) else "it opens at the next login"); out("copy of the old one:", a)
+elif mode == "reset":
+    if b and opens(b, pws[0]): stop(); out("the login password already opens this wallet, nothing to reset;", "open now" if start(pws[0]) else "it opens at the next login"); sys.exit(0)
+    stop()
+    for p in pids("pinentry", "pinentry-qt", "pinentry-qt5", "pinentry-gnome3", "pinentry-x11"): os.kill(p, signal.SIGTERM)
+    os.makedirs(D, 0o700, exist_ok=True); a = archive(False)
+    if not os.path.exists(S): fd = os.open(S, os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, os.urandom(56)); os.close(fd)
+    # ksecretd writes a brand-new wallet but does not leave it open: hand it the key a second time.
+    up = start(pws[0]) or (stop(), start(pws[0]))[1]; out("old wallet files moved to:", a)
+    b = open(W, "rb").read() if os.path.exists(W) else b""
+    out("new wallet:", "open now" if up else "opens at the next login", "| file:", (kind(b) + (", login password opens it" if opens(b, pws[0]) else ", CHECK FAILED")) if b else "written at first use")
+'''
+
+def ssh(host, args, stdin):
+    # The program goes in the command, so stdin carries only the passwords.
+    import base64
+    prog = base64.b64encode(BOX.encode()).decode()
+    return subprocess.run(["ssh", "-T", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=12", host,
+                           f"python3 -c \"import base64;exec(base64.b64decode('{prog}').decode())\" {args}"],
+                          input=stdin, text=True, timeout=120).returncode
+
+def login_password(host, every=False):
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix=".boxpw.", dir=os.path.expanduser("~")) as d:
+        f = d + "/e"
+        if subprocess.run(["logicsrc", "teams", "pull", CFG["team"], CFG["vault"]["project"], CFG["vault"]["env"], "--env", f], capture_output=True).returncode: sys.exit("vault not readable")
+        lines = open(f).read().splitlines(); subprocess.run(["shred", "-u", f])
+    val = lambda l: l.split("=", 1)[1].strip().strip("\"'")
+    if every: return "\n".join(dict.fromkeys(val(l) for l in lines if "PASSWORD=" in l))
+    for l in lines:
+        if l.startswith(HOSTS[host] + "="): return l.split("=", 1)[1].strip().strip("\"'")
+    sys.exit(f"{HOSTS[host]} is not in the vault")
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] not in ("status", "rekey", "reset"): print(__doc__); return 0 if a[:1] in ([], ["-h"], ["--help"]) else 2
+    hosts = a[1:] or (list(HOSTS) if a[0] == "status" else [])
+    if not hosts or [h for h in hosts if h not in HOSTS]: print("hosts:", ", ".join(HOSTS)); return 2
+    rc = 0
+    for h in hosts:
+        print(f"{h}: ", end="", flush=True)
+        if a[0] == "rekey":
+            p = sys.stdin.read().split("\n")
+            if len(p) < 2 or not p[0] or not p[1]: print("rekey needs the old and the new password on stdin"); return 2
+            rc |= ssh(h, "rekey", p[0] + "\n" + p[1] + "\n"); continue
+        pw = login_password(h)
+        if a[0] == "reset" and subprocess.run(["ssh", "-T", "-o", "LogLevel=ERROR", h, "sudo -k; sudo -S -p '' true"], input=pw + "\n", text=True, capture_output=True).returncode:
+            print("the saved password is not the login password; nothing changed"); rc = 1; continue
+        rc |= ssh(h, a[0], pw + "\n" + (login_password(h, True) + "\n" if a[0] == "status" else ""))
+    return rc
+sys.exit(main())

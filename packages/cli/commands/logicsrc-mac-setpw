@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""logicsrc mac-setpw <ssh host>: change the logged-in user's password on a Mac over ssh, old to new, and the login
+keychain with it. stdin: line 1 the current password, line 2 the new one. Never a root reset: with FileVault
+on, that would leave the disk on the old password. Prints "changed" on success, never a password."""
+import os,pty,select,sys,time,re
+host=sys.argv[1]; old=sys.stdin.readline().rstrip('\n'); new=sys.stdin.readline().rstrip('\n')
+if not old or not new: sys.exit('need the old and the new password on stdin')
+def drive(cmd):
+    steps=[(r'old password:',old),(r'new password:',new),(r'(retype|verify|again).*:',new)]
+    pid,fd=pty.fork()
+    if pid==0: os.execvp('ssh',['ssh','-tt','-o','LogLevel=ERROR','-o','ConnectTimeout=15',host,cmd])
+    buf='';i=0;end=time.time()+60
+    while time.time()<end:
+        r,_,_=select.select([fd],[],[],2)
+        if not r: continue
+        try: d=os.read(fd,4096).decode(errors='replace')
+        except OSError: break
+        if not d: break
+        buf+=d
+        if i<3 and re.search(steps[i][0],buf,re.I): time.sleep(.4); os.write(fd,steps[i][1].encode()+b'\n'); buf=''; i+=1
+    else: os.kill(pid,15)
+    return os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])
+if drive('passwd')!=0: sys.exit('the Mac refused the change; still the old password')
+print('changed')
+if drive('security set-keychain-password ~/Library/Keychains/login.keychain-db')!=0: print('note: the login keychain still has the old password')
