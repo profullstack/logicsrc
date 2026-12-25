@@ -187,3 +187,14 @@ describe("OAuth client ids are identifiers, never rotated (c0upons invalid_clien
     expect(skipped.map((t) => t.vault)).toEqual(["a"]);
   });
 });
+
+describe("scheduledBlock with includeDisruptive", () => {
+  const p = (key: string) => planRotations([{ vault: "a--prod", key, fingerprint: "f", updatedAt: "2026-01-01T00:00:00Z" }], new Map())[0]!;
+  it("lets session and webhook secrets through only when asked, never a wallet", () => {
+    for (const key of ["SESSION_SECRET", "COINPAY_WEBHOOK_SECRET"]) {
+      expect(scheduledBlock(p(key))).not.toBeNull();
+      expect(scheduledBlock(p(key), { includeDisruptive: true })).toBeNull();
+    }
+    expect(scheduledBlock(p("EVM_PRIVATE_KEY"), { includeDisruptive: true })).not.toBeNull();
+  });
+});

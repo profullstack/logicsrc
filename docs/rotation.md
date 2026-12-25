@@ -80,6 +80,11 @@ policy. A value shared by several vaults is off everywhere if it is off in one.
 `logicsrc teams rotation` and the Rotation page show the switch. You can still
 store a value you changed yourself with `--set-from-stdin`.
 
+After a break-in, `--scheduled --include-disruptive --propagate --approve` also
+rotates session secrets (everyone signs in again), CoinPay webhook secrets and
+database passwords, with the same health checks and rollback. It takes a while:
+run it in the background, because killing it can stop between two keys.
+
 Each value can carry its own instructions in an encrypted companion entry,
 `__ROTATE__<KEY>`, set with `logicsrc teams rotation-set`. Entries override the
 built-in catalog, with two exceptions: an entry can never make a wallet,
