@@ -131,7 +131,7 @@ describe("cloudflare-token", () => {
 describe("coinpay", () => {
   beforeEach(() => resetCoinpaySessions());
   const legacy = "cp_live_legacyAAAAAAAAAAAAAAAA";
-  function coinpay(opts: { login?: { status: number; body?: any } } = {}) {
+  function coinpay(opts: { login?: { status: number; body?: any }; masked?: boolean } = {}) {
     const state = { legacy, scoped: new Map<string, any>(), regenerated: 0, webhook: "whsec_old_xxxxxxxxxxxx", logins: 0, session: "session-jwt" };
     const { fetch, calls } = fakeFetch((m, url, auth, body) => {
       const p = url.pathname;
@@ -142,6 +142,7 @@ describe("coinpay", () => {
       }
       if (p === "/api/businesses" && m === "GET") {
         const ok = auth === state.legacy || [...state.scoped.values()].some((k) => k.raw === auth && !k.revoked_at) || auth === state.session;
+        if (ok && opts.masked && auth !== state.session) return { status: 200, body: { success: true, businesses: [{ id: "b1" }] } };
         return ok ? { status: 200, body: { success: true, businesses: [{ id: "b1", api_key: state.legacy, webhook_secret: state.webhook }] } } : { status: 401 };
       }
       if (auth !== state.session) return { status: 401 };
@@ -193,6 +194,16 @@ describe("coinpay", () => {
     expect(state.scoped.get("k1").revoked_at).toBe("now");
     await second.rollback();
     expect(state.scoped.get("k2").revoked_at).toBe("now");
+  });
+
+  it("legacy key and webhook secret still rotate when CoinPay leaves them out of a business key's answer", async () => {
+    const { state, fetch } = coinpay({ masked: true });
+    const minted = await coinpayApiKeyRotator.mint(ctx({ key: "COINPAY_API_KEY", oldValue: legacy, fetch, env }));
+    expect(minted.state).toEqual({ businessId: "b1", keyId: "k1" });
+    await minted.revokeOld();
+    expect(state.legacy).not.toBe(legacy);
+    const hook = await coinpayWebhookSecretRotator.mint(ctx({ key: "COINPAY_WEBHOOK_SECRET", oldValue: "whsec_old_xxxxxxxxxxxx", vaultValues: { COINPAY_API_KEY: minted.value }, fetch, env }));
+    expect(hook.value).toBe("whsec_new_yyyyyyyyyyyy");
   });
 
   it("refuses to run without a merchant session", async () => {

@@ -364,6 +364,9 @@ export const coinpayApiKeyRotator: ProviderRotator = {
         }
       }
     }
+    // CoinPay answers a business key with only that key's own business, and leaves
+    // api_key out. Not a scoped key + exactly one masked business = the legacy key.
+    if (!business && businesses.length === 1 && businesses[0].api_key === undefined) business = businesses[0];
     if (!business) throw new RotatorError("CoinPay: no business of this merchant owns the key (wrong COINPAY_ROTATE_* account?)");
     const name = `logicsrc ${ctx.key.toLowerCase()} ${day(ctx.now)}`;
     const created = await sessionCall(ctx, `${base}/api/businesses/${business.id}/api-keys`, {
@@ -415,7 +418,12 @@ export const coinpayWebhookSecretRotator: ProviderRotator = {
     await requireSession(ctx);
     const base = coinpayBase(ctx);
     const r = await call(ctx, `${base}/api/businesses`, { method: "GET", token: apiKey });
-    const business = (r.body?.businesses ?? []).find((b: any) => b.webhook_secret === ctx.oldValue);
+    let business = (r.body?.businesses ?? []).find((b: any) => b.webhook_secret === ctx.oldValue);
+    if (!business) {
+      // A business key's answer leaves webhook_secret out: ask as the merchant.
+      const mine = await sessionCall(ctx, `${base}/api/businesses`, { method: "GET" });
+      business = (mine.body?.businesses ?? []).find((b: any) => b.webhook_secret === ctx.oldValue);
+    }
     if (!business) throw new RotatorError("CoinPay: no business has this webhook secret");
     const g = await sessionCall(ctx, `${base}/api/businesses/${business.id}/webhook-secret`, { method: "POST" });
     if (g.status !== 200) fail("CoinPay regenerate webhook secret", g);
