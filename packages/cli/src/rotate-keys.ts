@@ -294,6 +294,8 @@ export interface RotateKeysOptions {
   max?: number;
   /** Write the JSON results (never values) to this file as well. */
   report?: string;
+  /** Sites that are already down do not block the rotation: their env is updated, they are not restarted. */
+  allowDown?: boolean;
   /** With scheduled: also rotate keys that sign users out or have no overlap (after an incident). */
   includeDisruptive?: boolean;
   /** Sites never rewritten or restarted: a value they hold is skipped. */
@@ -596,7 +598,7 @@ async function rotateTwoPhase(
   const siteDirs = [...new Map(hits.map((h) => [h.dir, h])).values()];
   const before = await inBatches(siteDirs, 3, (h) => deps.ops.health(h.dir, h.site));
   const sick = before.filter((b) => !b.ok);
-  if (sick.length) return { ...base, status: "skipped", sites, error: `unhealthy before rotation: ${sick.map((s) => `${s.site} (${s.detail})`).join(", ")}` };
+  if (sick.length && !options.allowDown) return { ...base, status: "skipped", sites, error: `unhealthy before rotation: ${sick.map((s) => `${s.site} (${s.detail})`).join(", ")}` };
 
   let rotator: ProviderRotator | undefined;
   let minted: Minted;
@@ -634,7 +636,8 @@ async function rotateTwoPhase(
       notes.push(`VAULTS NOT RESTORED: ${(err as Error).message}`);
     }
     for (const r of rewritten) restoreBackup(r.file, r.backup);
-    const restarted = await inBatches([...new Map(rewritten.map((r) => [r.dir, r])).values()], 3, (r) => deps.ops.restart(r.dir, r.site, false));
+    const up = rewritten.filter((r) => !sick.some((s) => s.site === r.site));
+    const restarted = await inBatches([...new Map(up.map((r) => [r.dir, r])).values()], 3, (r) => deps.ops.restart(r.dir, r.site, false));
     for (const r of restarted.filter((x) => !x.ok)) notes.push(`${r.site} did not come back on the old value: ${r.detail}`);
     const rb = await minted.rollback().catch((e: Error) => e.message);
     if (rb) notes.push(rb);
@@ -661,7 +664,13 @@ async function rotateTwoPhase(
       else sites.push({ site: h.site, file: h.file, keys: h.keys, backup });
     }
     const dirs = [...new Map(now.map((h) => [h.dir, { ...h, needsBuild: now.some((x) => x.dir === h.dir && x.needsBuild) }])).values()];
+    const down = new Set(sick.map((s) => s.site));
     const results = await inBatches(dirs, 3, async (h) => {
+      // Already down before we started: it has the new value on disk, and it is not ours to start.
+      if (down.has(h.site)) {
+        for (const s of sites.filter((x) => x.site === h.site)) Object.assign(s, { restart: "updated, not restarted: it was down before the rotation", ok: true });
+        return true;
+      }
       const r = await deps.ops.restart(h.dir, h.site, h.needsBuild);
       const hl = r.ok ? await deps.ops.health(h.dir, h.site) : { site: h.site, ok: false, detail: "not restarted" };
       for (const s of sites.filter((x) => x.site === h.site)) Object.assign(s, { restart: r.detail, health: hl.detail, ok: r.ok && hl.ok });

@@ -260,3 +260,17 @@ describe("rotation switch", () => {
     await expect(teamsRotationSwitchAction("acme", "a", "prod", ["NOPE"], false, quiet)).rejects.toThrow("Not in a--prod");
   });
 });
+
+describe("--allow-down", () => {
+  it("updates a site that was already down without restarting it, instead of refusing", async () => {
+    const team = await makeTeam({ "a--prod": { CRON_SECRET: OLD } });
+    const o = ops();
+    const health = o.health.bind(o);
+    o.health = async (dir, site) => (site === "b.com" ? { site, ok: false, detail: "nothing" } : health(dir, site));
+    const go = (allowDown: boolean) => teamsRotateKeysAction("acme", {}, { ...quiet, approve: true, propagate: root, allowDown }, { ops: o, strayText: () => [] });
+    expect((await go(false))[0]!.status).toBe("skipped");
+    expect((await go(true))[0]!.status).toBe("rotated");
+    expect(o.restarts).toEqual(["a.com"]);
+    expect(readFileSync(join(root, "b.com", "app.env"), "utf8")).toContain((await team.read("a--prod", "CRON_SECRET"))!);
+  });
+});
