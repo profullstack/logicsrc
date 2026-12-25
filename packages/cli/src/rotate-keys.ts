@@ -560,7 +560,9 @@ async function rotateTwoPhase(
   targetsIn: Array<{ vault: VaultState; key: string }>,
   base: RotationResult,
   options: RotateKeysOptions,
-  deps: Required<Pick<RotateDeps, "ops" | "fetch" | "now" | "env">> & { strayText: () => string[]; rotatorFor: (spec: RotationSpec) => ProviderRotator | undefined }
+  deps: Required<Pick<RotateDeps, "ops" | "fetch" | "now" | "env">> & { strayText: () => string[]; rotatorFor: (spec: RotationSpec) => ProviderRotator | undefined },
+  /** A value a person made and pasted in: written and rolled out like a minted one. */
+  pasted?: string
 ): Promise<RotationResult> {
   const spec = p.spec!;
   let targets = targetsIn;
@@ -586,7 +588,7 @@ async function rotateTwoPhase(
     if (!hits.length) return { ...base, status: "skipped", sites, error: "no consumer found on this box: rotate by hand where it is used" };
     if (strays) return { ...base, status: "skipped", sites, error: "also in the crontab or a script under ~/.local/bin or ~/scripts/bin: update those by hand" };
   }
-  const minter = spec.method === "provider" || spec.method === "desktop";
+  const minter = pasted === undefined && (spec.method === "provider" || spec.method === "desktop");
   if (minter) {
     const r = deps.rotatorFor(spec);
     if (!r) return { ...base, status: "todo", sites, error: spec.method === "desktop" ? "a desktop rotation needs --desktop <ssh-host> (or LOGICSRC_DESKTOP_HOST)" : `unknown rotator ${spec.provider}` };
@@ -608,7 +610,7 @@ async function rotateTwoPhase(
     const ctx: RotatorContext = { key: p.key, oldValue, vaultValues: firstValues, state: spec.state ?? {}, env: deps.env, fetch: deps.fetch, run: defaultRun, now: deps.now };
     minted = await rotator.mint(ctx);
   } else {
-    const replacement = await makeReplacement(p, oldValue);
+    const replacement = await makeReplacement(p, oldValue, pasted);
     const value = replacement.valueFor(first.key, oldValue);
     minted = { value, revokeOld: async () => undefined, rollback: async () => undefined };
   }
@@ -791,14 +793,14 @@ export async function teamsRotateKeysAction(slug: string, filter: RotationFilter
       continue;
     }
     try {
-      if (stdinValue === undefined && (spec?.method === "random" || spec?.method === "provider" || spec?.method === "desktop")) {
-        const r = withSkipped(await rotateTwoPhase(team, p, targets, base, options, deps));
+      if ((stdinValue !== undefined && options.propagate && spec?.method !== "ssh-keygen") || (stdinValue === undefined && (spec?.method === "random" || spec?.method === "provider" || spec?.method === "desktop"))) {
+        const r = withSkipped(await rotateTwoPhase(team, p, targets, base, options, deps, stdinValue));
         if (r.status === "rotated" || r.status === "rolled-back") live++;
         if (r.status === "rotated") r.apps = await resealAppGrants(team, p.fingerprint);
         results.push(r);
         continue;
       }
-      // ssh-keygen, command and --set-from-stdin: vault write only, consumers by hand.
+      // ssh-keygen, command and --set-from-stdin without --propagate: vault write only, consumers by hand.
       if (!options.approve) {
         results.push({ ...base, status: "would-rotate" });
         continue;

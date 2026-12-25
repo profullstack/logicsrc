@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   decryptValue,
@@ -272,5 +273,29 @@ describe("--allow-down", () => {
     expect((await go(true))[0]!.status).toBe("rotated");
     expect(o.restarts).toEqual(["a.com"]);
     expect(readFileSync(join(root, "b.com", "app.env"), "utf8")).toContain((await team.read("a--prod", "CRON_SECRET"))!);
+  });
+});
+
+describe("--set-from-stdin with --propagate", () => {
+  const paste = async (value: string, run: () => Promise<unknown>) => {
+    const real = Object.getOwnPropertyDescriptor(process, "stdin")!;
+    Object.defineProperty(process, "stdin", { configurable: true, value: Readable.from([Buffer.from(`${value}\n`)]) });
+    try {
+      return await run();
+    } finally {
+      Object.defineProperty(process, "stdin", real);
+    }
+  };
+  it("rolls a pasted key out to the sites, and puts the old one back when a site fails", async () => {
+    const team = await makeTeam({ "a--prod": { TELNYX_API_KEY: OLD } });
+    const go = (value: string, o: SiteOps) => paste(value, () => teamsRotateKeysAction("acme", {}, { ...quiet, approve: true, setFromStdin: true, propagate: root }, { ops: o, strayText: () => [] })) as Promise<any[]>;
+    expect((await go("KEY-new-from-a-person-1", ops(["b.com"])))[0].status).toBe("rolled-back");
+    expect(await team.read("a--prod", "TELNYX_API_KEY")).toBe(OLD);
+    expect(readFileSync(join(root, "a.com", "app.env"), "utf8")).toContain(OLD);
+    const o = ops();
+    expect((await go("KEY-new-from-a-person-2", o))[0].status).toBe("rotated");
+    expect(await team.read("a--prod", "TELNYX_API_KEY")).toBe("KEY-new-from-a-person-2");
+    expect(readFileSync(join(root, "a.com", "app.env"), "utf8")).toContain("KEY-new-from-a-person-2");
+    expect(o.restarts.sort()).toEqual(["a.com", "b.com"]);
   });
 });
