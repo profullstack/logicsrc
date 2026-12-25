@@ -82,6 +82,21 @@ export interface RotationSpec {
 export const ROTATE_PREFIX = ROTATION_ENTRY_PREFIX;
 /** `teams clean` archive records: metadata about an archived value, never consumed. */
 export const ARCHIVE_PREFIX = "__ARCHIVE__";
+/**
+ * The rotation switch. Every key rotates by default; a companion entry named
+ * `__ROTATE__OFF__<KEY>` turns one off. The switch is in the entry's NAME, so the
+ * server and the Rotation page can show it without decrypting anything, and the
+ * `__ROTATE__` prefix keeps it out of every .env, with older CLIs too.
+ */
+export const ROTATE_OFF_PREFIX = `${ROTATE_PREFIX}OFF__`;
+/** What the entry holds: a spec older CLIs parse and ignore. */
+export const ROTATE_OFF_VALUE = '{"method":"not-secret"}';
+
+/** Values switched off: an OFF entry on any vault:key turns the value off everywhere it is stored. */
+export function switchedOff(rows: Array<{ vault: string; key: string; fingerprint: string }>): Set<string> {
+  const off = new Set(rows.filter((r) => r.key.startsWith(ROTATE_OFF_PREFIX)).map((r) => `${r.vault}\u0000${r.key.slice(ROTATE_OFF_PREFIX.length)}`));
+  return new Set(rows.filter((r) => off.has(`${r.vault}\u0000${r.key}`)).map((r) => r.fingerprint));
+}
 
 export function isRotationEntry(name: string): boolean {
   return name.startsWith(ROTATE_PREFIX);
@@ -549,6 +564,8 @@ export interface PlannedRotation {
   oldestUpdate: string;
   method: RotationMethod | "unknown";
   source: "entry" | "catalog" | "none";
+  /** The key's rotation switch; on unless a `__ROTATE__OFF__<KEY>` entry says otherwise. */
+  rotation: "on" | "off";
   automatic: boolean;
   spec: RotationSpec | null;
 }
@@ -558,7 +575,7 @@ export interface PlannedRotation {
  * name in several vaults rotates once and is written to all of them. Rotation
  * entries, archive records and not-secret config are never planned.
  */
-export function planRotations(rows: PlanInput[], entrySpecs: Map<string, RotationSpec>): PlannedRotation[] {
+export function planRotations(rows: PlanInput[], entrySpecs: Map<string, RotationSpec>, off: Set<string> = switchedOff(rows)): PlannedRotation[] {
   const groups = new Map<string, PlanInput[]>();
   for (const r of rows) {
     if (isRotationEntry(r.key) || r.key.startsWith(ARCHIVE_PREFIX) || r.fingerprint === EMPTY_FINGERPRINT) continue;
@@ -593,7 +610,8 @@ export function planRotations(rows: PlanInput[], entrySpecs: Map<string, Rotatio
       oldestUpdate: members.map((m) => isoTime(m.updatedAt)).sort()[0]!,
       method: spec?.method ?? "unknown",
       source: fromEntry ? "entry" : spec ? "catalog" : "none",
-      automatic: isAutomatic(spec),
+      rotation: off.has(first.fingerprint) ? "off" : "on",
+      automatic: !off.has(first.fingerprint) && isAutomatic(spec),
       spec
     });
   }

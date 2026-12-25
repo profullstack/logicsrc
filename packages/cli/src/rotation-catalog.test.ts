@@ -121,7 +121,7 @@ describe("entry specs", () => {
 });
 
 describe("scheduledBlock", () => {
-  const p = (spec: any) => ({ key: "K", vaults: ["a--prod"], fingerprint: "f", oldestUpdate: "", method: spec.method, source: "catalog" as const, automatic: isAutomatic(spec), spec });
+  const p = (spec: any) => ({ key: "K", vaults: ["a--prod"], fingerprint: "f", oldestUpdate: "", method: spec.method, source: "catalog" as const, rotation: "on" as const, automatic: isAutomatic(spec), spec });
   it("lets plain random secrets and overlapping provider rotators through, nothing else", () => {
     expect(scheduledBlock(p(catalogSpec("CRON_SECRET")))).toBeNull();
     expect(scheduledBlock(p(catalogSpec("RESEND_API_KEY")))).toBeNull();

@@ -7,7 +7,7 @@
 // own `__ROTATE__<KEY>` entry is encrypted, so the page can only say that one
 // exists; the CLI, which can decrypt it, is the authority on what it says.
 import { all } from "../db.mjs";
-import { planRotations, isoTime } from "@logicsrc/cli/dist/rotation-catalog.js";
+import { planRotations, isoTime, switchedOff } from "@logicsrc/cli/dist/rotation-catalog.js";
 import { DESKTOP_RECIPES } from "@logicsrc/cli/dist/desktop-recipes.js";
 
 const ROTATE_PREFIX = "__ROTATE__";
@@ -56,7 +56,8 @@ export async function rotationPlan(teamId, { project, env, keys, vaultFilter = (
   const wanted = keys?.length ? new Set(keys.map((k) => String(k).toUpperCase())) : null;
   const plan = planRotations(
     rows.filter((r) => inFilter(r.vault)).map((r) => ({ vault: r.vault, key: r.key, fingerprint: r.fingerprint, updatedAt: Number(r.updated_at) })),
-    new Map()
+    new Map(),
+    switchedOff(rows)
   ).filter((p) => !wanted || wanted.has(p.key.toUpperCase()));
   return plan.map((p) => {
     const spec = p.spec ?? {};
@@ -69,6 +70,7 @@ export async function rotationPlan(teamId, { project, env, keys, vaultFilter = (
       method: p.method,
       ...(spec.provider ? { provider: spec.provider } : {}),
       ...(recipe ? { recipe: recipe.id, desktopMode: recipe.mode } : {}),
+      rotation: p.rotation,
       automatic: p.automatic,
       owner: spec.owner ?? null,
       family: spec.family ?? null,
