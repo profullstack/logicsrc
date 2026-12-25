@@ -401,6 +401,12 @@ export async function teamsRotateIdentityAction(options: { format: OutputFormat 
 export async function teamsKeyImportAction(options: { format: OutputFormat }): Promise<void> {
   const raw = readFileSync(0, "utf8").trim();
   if (!raw) throw new Error("Paste the identity secret key (or the whole identity.json) on stdin.");
+  const keys = await installIdentitySecret(raw);
+  print({ fingerprint: keyFingerprint(keys.publicKey), postQuantum: Boolean(keys.pqSecretKey), file: identityPath() }, options.format);
+}
+
+/** Make this the machine's identity key, once the account confirms it is the registered one. The previous file is kept beside it. */
+export async function installIdentitySecret(raw: string): Promise<IdentityKeyPair> {
   const { secretKey, pqSecretKey, legacyPqSecretKey } = parseIdentitySecret(raw);
   const publicKey = await publicKeyForSecret(secretKey);
   const pqPublicKey = pqSecretKey ? await pqPublicKeyForSecret(pqSecretKey) : undefined;
@@ -438,7 +444,7 @@ export async function teamsKeyImportAction(options: { format: OutputFormat }): P
   backupIdentityFile();
   saveIdentity({ ...(current ?? { createdAt: new Date().toISOString() }), keys } as Parameters<typeof saveIdentity>[0]);
   console.error(`Imported identity key ${keyFingerprint(publicKey)}${keys.pqSecretKey ? " (with its post-quantum half)" : ""} into ${identityPath()} (0600).`);
-  print({ fingerprint: keyFingerprint(publicKey), postQuantum: Boolean(keys.pqSecretKey), file: identityPath() }, options.format);
+  return keys as IdentityKeyPair;
 }
 
 // ----------------------------------------------------------------------- rekey

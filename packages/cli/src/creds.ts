@@ -1,5 +1,6 @@
 import type { Command } from "commander";
 import { registerCredsCommands } from "@logicsrc/opencreds/commands";
+import { syncTeamKeyQuietly } from "./team-key-escrow.js";
 import { accountRecoveryFor, accountRemoteFor } from "./vault-sync.js";
 
 /**
@@ -61,6 +62,10 @@ Email recovery (opt-in, $5 lifetime) is a second way back in, through your accou
   logicsrc vault recover --email                           that code + a fresh emailed one-time code
   logicsrc vault recovery status | disable
 
+One way in for everything: keep the key to your TEAM vaults in this vault, and
+its password or recovery key opens both, on any machine:
+  logicsrc teams key --save-to-vault                       once, on a machine that opens your team vaults
+
 Help for any command: logicsrc vault <command> --help   (or: logicsrc vault help <command>)
 `;
 
@@ -76,5 +81,13 @@ export function registerOpenCredsCommands(program: Command): void {
     .addHelpText("after", VAULT_GUIDE);
 
   // Logged in: the vault syncs to the account around every command.
-  registerCredsCommands(vault, { remote: accountRemoteFor, emailRecovery: accountRecoveryFor });
+  registerCredsCommands(vault, {
+    remote: accountRemoteFor,
+    emailRecovery: accountRecoveryFor,
+    // The account's own vault only (accountRemoteFor's rule): a --home vault is a scratch copy.
+    onOpened: async (store, userKey) => {
+      const meta = store.readMeta();
+      if (meta && accountRemoteFor(store)) await syncTeamKeyQuietly(store, meta, userKey, (line) => process.stderr.write(`${line}\n`));
+    }
+  });
 }

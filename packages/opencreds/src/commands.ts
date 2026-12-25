@@ -315,6 +315,12 @@ export interface RegisterOptions {
    * `recover --email` and `recovery …` explain that they need `logicsrc login`.
    */
   emailRecovery?: (store: VaultStore) => EmailRecoveryClient | undefined;
+  /**
+   * Called after `unlock` and `recover` opened the vault, before the sync that
+   * follows the command, so an item written here is pushed with it. It must not
+   * throw: the vault is already open and the command has succeeded.
+   */
+  onOpened?: (store: VaultStore, userKey: Uint8Array) => Promise<void>;
 }
 
 // Commands that never touch a vault on disk, plus `sync`, which syncs itself.
@@ -406,6 +412,7 @@ export function registerCredsCommands(parent: Command, options: RegisterOptions 
           fail((err as Error).message, EXIT.CRYPTO);
         }
         store.appendAudit(auditEvent({ action: "vault.unlock", namespace: meta.namespace, profile: meta.profile }));
+        await options.onOpened?.(store, userKey);
 
         // A plain interactive `unlock` should do what people expect: unlock
         // the vault for subsequent commands. The export-only behavior remains
@@ -530,6 +537,8 @@ export function registerCredsCommands(parent: Command, options: RegisterOptions 
         process.stdout.write(`Master password changed. Not one item was re-encrypted.\n\n`);
         process.stdout.write(`  New recovery key   ${reset.recoveryKey}\n\n`);
         process.stdout.write("The old recovery key no longer works.\n");
+        unlockedKey = userKey;
+        await options.onOpened?.(store, userKey);
       });
     });
 
@@ -560,6 +569,7 @@ export function registerCredsCommands(parent: Command, options: RegisterOptions 
     process.stdout.write(`Master password changed through email recovery. Not one item was re-encrypted.\n\n`);
     process.stdout.write(`  New recovery key   ${result.recoveryKey}\n\n`);
     process.stdout.write("Write it down now; it will not be shown again. The old recovery key no longer works.\n");
+    await options.onOpened?.(store, result.userKey);
     if (result.reenrolled) {
       process.stdout.write(
         `Email recovery is re-armed: a NEW recovery code was emailed to ${result.reenrolledEmail}. ` +

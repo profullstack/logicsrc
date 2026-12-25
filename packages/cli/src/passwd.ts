@@ -28,6 +28,7 @@ import {
 } from "@logicsrc/opencreds";
 import { KeyringStore, createKeyring, fingerprintOf, openEntry, sealEntry, unlockKeyring, type KeyringEntry } from "./keyring.js";
 import { accountKeyringRemote, syncKeyring, type KeyringRemote } from "./keyring-sync.js";
+import { syncTeamKeyQuietly } from "./team-key-escrow.js";
 import { accountRecoveryFor, accountRemoteFor } from "./vault-sync.js";
 
 /**
@@ -399,6 +400,9 @@ export async function changeAllPasswords(
       result.emailRearmError = (e as Error).message;
     }
   }
+
+  // The key to the team vaults, when the vault keeps it: refresh it, or put it back on this machine.
+  if (currentVaultMeta && opened && !deps.vault && vaultRemote) await syncTeamKeyQuietly(vault, currentVaultMeta, opened.userKey, say);
 
   // 4. The account's copies, in this same run: the reset is for everything the
   // account owns, and other machines only ever see the account's copy.

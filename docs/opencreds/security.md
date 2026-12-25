@@ -194,6 +194,20 @@ missing confirmation never spends the code.
 Running `logicsrc vault recovery enable` without the flag goes back to the
 split-key scheme and deletes the stored U; so does `recovery disable`.
 
+### The team identity key kept in the vault (opt-in)
+
+`logicsrc teams key --save-to-vault` stores the account's identity key, the one
+that opens its team vaults, as an encrypted item in the personal vault. The
+vault's password and recovery key then open the team vaults too, on any machine
+signed in to the account. It is refreshed or restored after `vault unlock`,
+`vault recover` and `passwd`; only the key registered on the account is ever
+stored or installed. It is off until that command is run, and deleting the item
+turns it off.
+
+The trade: opening the personal vault now also opens the team vaults. With
+**assisted** recovery on, that includes the server operator, and anyone who
+takes the database and the escrow key.
+
 ## Reporting
 
 Security issues in the specification or the reference implementation:
