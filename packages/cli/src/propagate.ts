@@ -182,9 +182,9 @@ export interface SiteOps {
   health(dir: string, site: string): Promise<RestartResult>;
 }
 
-function sh(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<{ code: number | null; tail: string }> {
+function sh(cmd: string, args: string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv = process.env): Promise<{ code: number | null; tail: string }> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env });
     let tail = "";
     const keep = (b: Buffer) => {
       tail = (tail + b.toString()).slice(-600);
@@ -212,6 +212,24 @@ async function status(url: string): Promise<number> {
   }
 }
 
+/** The image to pin as APP_IMAGE from `docker compose ps` lines ("service image"): the app service, else the only one. */
+export function pickAppImage(psLines: string): string | undefined {
+  const rows = psLines.split("\n").map((l) => l.trim().split(/\s+/)).filter((r) => r.length === 2);
+  return (rows.find((r) => r[0] === "app") ?? rows.find((r) => r[0] === "web") ?? (rows.length === 1 ? rows[0] : undefined))?.[1];
+}
+
+/**
+ * Prebuilt sites run `image: ${APP_IMAGE:-<site>-app:latest}` and only deploy-app.sh
+ * sets APP_IMAGE. Without it a recreate asks for :latest, which is missing (restart
+ * fails) or stale (an old release comes back). Pin the image that is running now.
+ */
+async function runningImageEnv(dir: string, compose: string): Promise<NodeJS.ProcessEnv> {
+  if (process.env.APP_IMAGE || !readFileSync(join(dir, compose), "utf8").includes("${APP_IMAGE")) return process.env;
+  const ps = await sh("docker", ["compose", "-f", compose, "--env-file", "deploy.env", "ps", "--format", "{{.Service}} {{.Image}}"], dir, 60_000);
+  const image = ps.code === 0 ? pickAppImage(ps.tail) : undefined;
+  return image ? { ...process.env, APP_IMAGE: image } : process.env;
+}
+
 /** dev2: recreate with the site's own deploy.env through deploy-gate (3 slots); rebuild via deploy-app.sh when a build-time value changed. */
 export const dev2Ops: SiteOps = {
   async restart(dir, site, needsBuild) {
@@ -231,7 +249,8 @@ export const dev2Ops: SiteOps = {
     // Never without the site's deploy.env: compose would drop APP_PORT and friends.
     if (!existsSync(join(dir, "deploy.env"))) return { site, ok: false, detail: "no deploy.env: refusing a bare docker compose up" };
     const args = ["compose", "-f", compose, "--env-file", "deploy.env", "up", "-d", "--no-build", "--force-recreate"];
-    const r = gate ? await sh(gate, ["--name", site, "--", "docker", ...args], dir, 900_000) : await sh("docker", args, dir, 900_000);
+    const env = await runningImageEnv(dir, compose);
+    const r = gate ? await sh(gate, ["--name", site, "--", "docker", ...args], dir, 900_000, env) : await sh("docker", args, dir, 900_000, env);
     return { site, ok: r.code === 0, detail: r.code === 0 ? "recreated" : `compose exit ${r.code}: ${r.tail}` };
   },
   async health(dir, site) {
