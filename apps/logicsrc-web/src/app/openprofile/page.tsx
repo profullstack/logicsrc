@@ -91,9 +91,9 @@ const VOICE = `## Voice
 
 const RULES: Array<[string, string]> = [
   ["One # heading", "It is the name. More than one and the first wins; none and the reader says it has no name."],
-  ["The identity block", "The bullet list under the name. Kind, Handle, Emoji, Pronouns, Web (Website is an alias), Email, Languages, Accent, Dialect, Avatar, Pay, Resume are understood; unknown keys are kept as written. Languages are names or BCP-47 tags, most-used first, with an optional level; Accent and Dialect are self-described, shown as written and never inferred, and nothing ranks or refuses a person by them."],
+  ["The identity block", "The bullet list under the name. Kind, Handle, Emoji, Pronouns, Web (Website is an alias), Email, Languages, Accent, Dialect, Avatar, Pay, Resume, Phone, PGP, Legal, Industry, Id (a permanent URL that survives renames) and Updated are understood; unknown keys are kept as written. Languages are names or BCP-47 tags, most-used first, with an optional level; Accent and Dialect are self-described, shown as written and never inferred, and nothing ranks or refuses a person by them."],
   ["The headline", "One prose line between the block and the first ##. It is the bio a directory shows next to the name."],
-  ["## opens a section", "Kept verbatim and normalised for matching: accounts, topics, reshare, operator, voice, links, about, projects, services, contact. Unknown sections are kept."],
+  ["## opens a section", "Kept verbatim and normalised for matching: accounts, topics, reshare, operator, voice, links, about, projects, services, team, contact. Services lists offers with a price in one of five forms (fixed, from, range, free, on request); Team is an organization's claim until each person's own file names it. Unknown sections are kept."],
   ["Accounts", "One bullet per account and the URL is the identity. The network is derived from the host. An account is a claim until the page links back."],
   ["Topics", "The words you would use to find yourself. Readers lowercase, strip #, and match loosely. No taxonomy at write time."],
   ["Reshare", "What you will amplify for others and what it costs: Networks, Topics, Not, Rate, Limit. No section means no offer."],
@@ -105,14 +105,15 @@ const RULES: Array<[string, string]> = [
 const DISCOVERY: Array<[string, string, string]> = [
   ["Well-known", "/.well-known/openprofile.md", "A domain that is a person or an agent. The canonical location for a personal site."],
   ["Link relation", "<link rel=\"openprofile\" href=\"...\">", "Any HTML page, or a Link header on anything else. A platform points each profile page at its owner's file."],
-  ["Platform path", "/candidates/ada/openprofile.md", "A platform serving many people serves the file next to each profile page and links it from the page."]
+  ["Platform path", "/candidates/ada/openprofile.md", "A platform serving many people serves the file next to each profile page and links it from the page."],
+  ["WebFinger", "/.well-known/webfinger?resource=acct:ada@social.example", "A platform that already answers WebFinger adds a link with rel openprofile, so a reader holding only an address finds the file. Renamed paths answer 301 and Id stays the same."]
 ];
 
 const ABSENT: Array<[string, string]> = [
   ["No required fields", "A name and one line of prose is a valid file."],
   ["No schema version", "Readers ignore what they do not recognise, so a file written today reads in five years."],
   ["No signatures", "Verification is bidirectional linking, which every platform already supports in some form."],
-  ["No JSON", "A reader may derive a structured view and must regenerate it from the Markdown on every read. The Markdown is the canonical copy."],
+  ["No JSON as the source", "vCard, JSContact, JSON-LD and h-card views may be served next to the file, made from it. A reader may derive a structured view and must regenerate it from the Markdown on every read. The Markdown is the canonical copy."],
   ["No inference", "A Match key, a language, an accent or a dialect is never filled from a photo, a name, a handle, a location, a voice or another site. What is not written is unstated, and a platform that wants it asks the person."]
 ];
 
@@ -139,7 +140,7 @@ export default function OpenProfilePage(): ReactNode {
           copied between tools.
         </p>
         <p style={{ color: "#5b6b7a" }}>
-          Status: 0.6. A convention already in use by{" "}
+          Status: 0.7. A convention already in use by{" "}
           <a href="https://mynaposter.com">myna</a> and{" "}
           <a href="https://agenticjobs.pwa.pit.world">agenticjobs</a>, published so others can serve and read
           the same file.
