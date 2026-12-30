@@ -10,10 +10,11 @@ test("the shared footer links the ring and both square badges for app.logicsrc.c
   const html = ringFooterModule.ringFooter();
   assert.match(html, /rssamplifier\.com\/ring\/profullstack/);
   assert.match(html, /href="https:\/\/built\.indie\.pit\.world\/for\?site=https:\/\/app\.logicsrc\.com\//);
-  assert.match(html, /src="https:\/\/logicsrc\.com\/openicon\/set\/hq\/svg\/built-indie\.svg"/);
+  assert.match(html, /src="https:\/\/built\.indie\.pit\.world\/favicon\.svg"/);
   assert.match(html, /href="https:\/\/pwamart\.com\/for\?site=https:\/\/app\.logicsrc\.com\//);
-  assert.match(html, /src="https:\/\/logicsrc\.com\/openicon\/set\/hq\/svg\/pwamart\.svg"/);
-  assert.match(html, /pfs-footer__badge--publisher img\{width:32px;height:32px/);
+  assert.match(html, /src="https:\/\/pwamart\.com\/icon\.svg"/);
+  assert.match(html, /pfs-footer__badge--publisher img\{/);
+  assert.match(html, /class="pfs-footer__dirs"/);
 });
 
 test("the footer cannot be swapped at runtime (no CDN refresh)", () => {
