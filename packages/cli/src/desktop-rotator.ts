@@ -55,7 +55,7 @@ export class DesktopError extends Error {
 
 /** The session the desktop layer runs in (Wayland + user D-Bus), for a non-interactive ssh. */
 export const DESKTOP_ENV =
-  'export PATH="$HOME/.local/bin:$PATH" XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus";';
+  'export PATH="$HOME/.local/bin:$PATH" XDG_RUNTIME_DIR="/run/user/$(id -u)" DISPLAY="${DISPLAY:-:0}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus";';
 
 /**
  * Exactly what the remote agent may do: drive the desktop and its agent browser
@@ -146,7 +146,7 @@ export function captureSteps(file: string, what: string): string[] {
   ];
 }
 
-export function createPrompt(r: DesktopRecipe, vars: { oldTail: string; name: string; file: string }): string {
+export function createPrompt(r: DesktopRecipe, vars: { oldTail: string; name: string; file: string; id?: string }): string {
   const create = r.create.map((s) => fillRecipe(s, vars));
   return [
     `Task: rotate the ${r.title} on ${r.url}.`,
@@ -156,6 +156,7 @@ export function createPrompt(r: DesktopRecipe, vars: { oldTail: string; name: st
     ...create.map((s, i) => `${i + 3}. ${s}`),
     `${create.length + 3}. While the dialog shows the new key:`,
     ...captureSteps(vars.file, "the new key"),
+    ...(r.companion ? ["   Both values belong together, so also:", ...captureSteps(`${vars.file}-companion`, r.companion.what)] : []),
     `${create.length + 4}. Close the dialog. Finish with: ROTATION_RESULT: ok`,
     "",
     ...RULES
@@ -177,7 +178,7 @@ export function selfTestPrompt(nonce: string, file: string): string {
   ].join("\n");
 }
 
-export function revokePrompt(r: DesktopRecipe, vars: { tail: string; keepTail: string }): string {
+export function revokePrompt(r: DesktopRecipe, vars: { tail: string; keepTail: string; id?: string }): string {
   return [
     `Task: revoke one ${r.title} on ${r.url}.`,
     BROWSER,
@@ -207,6 +208,8 @@ export interface DesktopDeps {
   exec?: DesktopExec;
   /** Roll recipes (old key dies on create) run only with this (--allow-roll). */
   allowRoll?: boolean;
+  /** Wait between checks of a new value the provider takes time to honour. Tests pass 0. */
+  verifyWaitMs?: number;
   /** Shared by every desktop key in one run: one status check, one capture self-test. */
   session?: DesktopSession;
 }
@@ -271,6 +274,26 @@ export async function captureSelfTest(host: string, exec: DesktopExec, session: 
   }
 }
 
+/**
+ * The new Google client secret must work with the refresh token stored beside it
+ * before the old one goes. Google can take a few minutes to honour a new secret.
+ */
+async function verifyGoogle(ctx: RotatorContext, secret: string, waitMs: number): Promise<void> {
+  const { CHROME_CLIENT_ID: client_id, CHROME_REFRESH_TOKEN: refresh_token } = ctx.vaultValues;
+  if (!client_id || !refresh_token) throw new DesktopError("no CHROME_CLIENT_ID and CHROME_REFRESH_TOKEN beside the secret: the new one cannot be checked", "bad-capture");
+  let why = "";
+  for (let i = 0; i < 10; i++) {
+    if (i) await new Promise((r) => setTimeout(r, waitMs));
+    const res = await ctx.fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      body: new URLSearchParams({ client_id, client_secret: secret, refresh_token, grant_type: "refresh_token" })
+    });
+    if (res.ok) return;
+    why = String(((await res.json().catch(() => ({}))) as { error?: string }).error ?? res.status);
+  }
+  throw new DesktopError(`Google does not accept the new client secret (${why})`, "bad-capture");
+}
+
 async function runAgent(host: string, exec: DesktopExec, prompt: string): Promise<{ code: string; detail: string }> {
   const cmd = `${DESKTOP_ENV} claude -p --output-format text --allowedTools ${DESKTOP_TOOLS.join(" ")}`;
   const r = await exec(host, cmd, { input: prompt, timeoutMs: AGENT_TIMEOUT });
@@ -313,6 +336,8 @@ export function desktopRotator(recipeId: string, deps: DesktopDeps): ProviderRot
     async preflight(ctx) {
       if (!recipe) return `unknown desktop recipe ${recipeId}`;
       if (recipe.mode === "report") return `${recipe.title}: report-only (${recipe.revokeNote})`;
+      if (recipe.idFrom && !ctx.vaultValues[recipe.idFrom]) return `${recipe.title}: ${recipe.idFrom} is not in the same vault, so the right entry cannot be found`;
+      if (recipe.companion && !ctx.vaultValues[recipe.companion.name]) return `${recipe.title}: ${recipe.companion.name} is not in the same vault, and the two change together`;
       if (ctx.oldValue.length < 8) return "the old value is too short to identify by its last 4 characters";
       if (recipe.mode === "roll" && !deps.allowRoll)
         return `${recipe.title} rolls in place (the old key dies at once): pass --allow-roll to let the desktop agent change it (a capture self-test runs first)`;
@@ -333,9 +358,16 @@ export function desktopRotator(recipeId: string, deps: DesktopDeps): ProviderRot
       const file = `~/.cache/rot/${id}`;
       const oldTail = tail(ctx.oldValue);
       const name = `logicsrc ${ctx.key.toLowerCase()} ${ctx.now.toISOString().slice(0, 10)}`;
+      const pageId = recipe.idFrom ? { id: ctx.vaultValues[recipe.idFrom] } : {};
+      const companionFile = recipe.companion ? `${file}-companion` : undefined;
+      const shredAll = async () => {
+        const left = [await shred(host, exec, file), companionFile ? await shred(host, exec, companionFile) : undefined].filter(Boolean);
+        return left.length ? left.join("; ") : undefined;
+      };
       let value = "";
+      let companion = "";
       try {
-        const res = await runAgent(host, exec, createPrompt(recipe, { oldTail, name, file }));
+        const res = await runAgent(host, exec, createPrompt(recipe, { oldTail, name, file, ...pageId }));
         if (res.code !== "ok") raise(res, `create ${recipe.title}`);
         value = await readCapture(host, exec, file);
         if (!value) throw new DesktopError(`the desktop agent saved nothing to ${host}:${file}`, "bad-capture");
@@ -343,9 +375,19 @@ export function desktopRotator(recipeId: string, deps: DesktopDeps): ProviderRot
         if (/\s/.test(value) || value.length < 16 || (recipe.pattern && !new RegExp(recipe.pattern).test(value))) {
           throw new DesktopError(`the captured value (${value.length} chars) does not look like a ${recipe.title}`, "bad-capture");
         }
+        if (recipe.companion && companionFile) {
+          companion = await readCapture(host, exec, companionFile);
+          if (!new RegExp(recipe.companion.pattern).test(companion)) throw new DesktopError(`${recipe.companion.what} was not captured`, "bad-capture");
+        }
+        if (recipe.verify === "google-oauth") await verifyGoogle(ctx, value, deps.verifyWaitMs ?? 30_000);
         session.captureProven = true;
       } catch (err) {
-        await shred(host, exec, file);
+        // After a roll the old key may be dead already, and the capture can be the only copy of the new one: keep it.
+        if (recipe.mode === "roll") {
+          if (err instanceof DesktopError) err.message += `; the old key may already be dead: whatever was captured is kept in ${host}:${file}`;
+          throw err;
+        }
+        await shredAll();
         // A key may have been created before the failure: say so, with its name, never its value.
         if (err instanceof DesktopError && err.code === "bad-capture") err.message += `; delete the key named "${name}" at ${recipe.url} if it was created`;
         throw err;
@@ -353,17 +395,18 @@ export function desktopRotator(recipeId: string, deps: DesktopDeps): ProviderRot
       const newTail = tail(value);
       return {
         value,
+        ...(recipe.companion ? { companions: { [recipe.companion.name]: companion } } : {}),
         state: { desktopKeyName: name, desktopTail: newTail },
         async revokeOld() {
           try {
             if (recipe.mode === "roll") return undefined; // the roll already killed it
             if (!recipe.revoke) return `${recipe.title}: ${recipe.revokeNote ?? "revoke the old key by hand"} (old key ends in ${oldTail})`;
             if (newTail === oldTail) return `old and new ${recipe.title}s both end in ${oldTail}: revoke the old one by hand at ${recipe.url} (keep "${name}")`;
-            const res = await runAgent(host, exec, revokePrompt(recipe, { tail: oldTail, keepTail: newTail }));
+            const res = await runAgent(host, exec, revokePrompt(recipe, { tail: oldTail, keepTail: newTail, ...pageId }));
             if (res.code === "ok") return undefined;
             return `revoking the old ${recipe.title} (ends in ${oldTail}) failed on the desktop (${res.code}${res.detail ? `: ${res.detail}` : ""}): it is still live, delete it at ${recipe.url}`;
           } finally {
-            const left = await shred(host, exec, file);
+            const left = await shredAll();
             if (left) console.error(`Warning: ${left}`);
           }
         },
@@ -371,15 +414,16 @@ export function desktopRotator(recipeId: string, deps: DesktopDeps): ProviderRot
           const notes: string[] = [];
           try {
             if (recipe.mode === "roll") {
-              notes.push(`${recipe.title} cannot be changed back: the new key is live, keep it and finish redeploying the consumers`);
+              // The caller has just put the dead old value back in the vaults: this file is the only copy of the live one.
+              notes.push(`${recipe.title} cannot be changed back: the new key is live and kept in ${host}:${file}; store it with --set-from-stdin, then shred the file`);
             } else if (recipe.revoke && newTail !== oldTail) {
-              const res = await runAgent(host, exec, revokePrompt(recipe, { tail: newTail, keepTail: oldTail })).catch((e: Error) => ({ code: "error", detail: e.message }));
+              const res = await runAgent(host, exec, revokePrompt(recipe, { tail: newTail, keepTail: oldTail, ...pageId })).catch((e: Error) => ({ code: "error", detail: e.message }));
               if (res.code !== "ok") notes.push(`delete the new ${recipe.title} "${name}" (ends in ${newTail}) at ${recipe.url} by hand`);
             } else {
               notes.push(`delete the new ${recipe.title} "${name}" at ${recipe.url} by hand`);
             }
           } finally {
-            const left = await shred(host, exec, file);
+            const left = recipe.mode === "roll" ? undefined : await shredAll();
             if (left) notes.push(left);
           }
           return notes.length ? notes.join("; ") : undefined;

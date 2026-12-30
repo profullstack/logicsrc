@@ -67,6 +67,15 @@ new-value-command | logicsrc teams rotate-keys <team> <project> <env> --key NAME
 | `not-secret` | nothing: public config, dropped from the plan | n/a |
 | `identifier` | nothing: an OAuth client id (`*_CLIENT_ID`) is registered at the provider, not a secret | never |
 
+Browser-store and package keys (`FIREFOX_JWT_SECRET` with its issuer,
+`CHROME_CLIENT_SECRET`, `EDGE_API_KEY`, `CHOCOLATEY_API_KEY`) are `desktop`. The
+provider must be signed in once in the desktop's agent browser. Firefox and
+Chocolatey replace the key in place, so they need `--allow-roll`; if such a run
+fails after the change, the new key is kept in `~/.cache/rot/` on the desktop
+host, because it is then the only live copy. `CHROME_REFRESH_TOKEN` is not
+rotated: it is useless without the client secret, so replacing the secret and
+deleting the old one is enough.
+
 Every key has a rotation switch, **on by default**. Turn one off when it must not
 change, and back on later:
 
