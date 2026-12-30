@@ -274,7 +274,7 @@ const CATALOG: CatalogRule[] = [
     ], "https://dashboard.stripe.com/apikeys")
   },
   {
-    test: /^NPM_TOKEN$|^PYPI_API_TOKEN$|^CHOCOLATEY_API_KEY$/,
+    test: /^NPM_TOKEN$|^PYPI_API_TOKEN$/,
     spec: anthony("package-registry", "publishes packages: a person creates it", [
       "Anthony: create a granular automation token on the registry (npmjs.com > Access Tokens), scoped to the packages it publishes.",
       STORE,
@@ -379,7 +379,11 @@ const CATALOG: CatalogRule[] = [
   { test: /^ANTHROPIC(_[A-Z0-9]+)*_API_KEY$|^CLAUDE_API_KEY$/, spec: desktop("anthropic") },
   { test: /^(CLAUDE_CODE|CLAUDE|ANTHROPIC)_OAUTH_(TOKEN|REFRESH_TOKEN)$/, spec: desktop("claude-oauth") },
   { test: /^(GEMINI|GOOGLE)_API_(KEY|SECRET)$|^EXPO_PUBLIC_GOOGLE_API_KEY$/, spec: provider("Google Cloud credentials (same API restrictions)", "https://console.cloud.google.com/apis/credentials", [], { family: "google" }) },
-  { test: /^GOOGLE(_OAUTH)?_CLIENT_SECRET$|^CHROME_(CLIENT_SECRET|REFRESH_TOKEN)$/, spec: provider("Google Cloud OAuth client (Add secret, then disable the old one)", "https://console.cloud.google.com/apis/credentials", [], { family: "google" }) },
+  { test: /^CHOCOLATEY_API_KEY$/, spec: desktop("chocolatey") },
+  { test: /^FIREFOX_JWT_SECRET$/, spec: desktop("firefox-addons") },
+  { test: /^EDGE_API_KEY$/, spec: desktop("edge-addons") },
+  { test: /^CHROME_CLIENT_SECRET$/, spec: desktop("google-oauth-client-secret") },
+  { test: /^GOOGLE(_OAUTH)?_CLIENT_SECRET$|^CHROME_REFRESH_TOKEN$/, spec: provider("Google Cloud OAuth client (Add secret, then disable the old one)", "https://console.cloud.google.com/apis/credentials", [], { family: "google" }) },
   {
     test: /^SUPABASE_ACCESS_TOKEN$/,
     spec: provider("Supabase account tokens", "https://supabase.com/dashboard/account/tokens", [], { family: "supabase" })

@@ -1,0 +1,59 @@
+# CI for this repository, on c0mpute (`c0mpute ci`), not GitHub Actions.
+#
+#   git push && c0mpute ci run --ref HEAD --github-status
+#
+# runs both jobs on the builders this machine trusts and reports each one on the
+# commit as `c0mpute/<job>`. `c0mpute ci watch profullstack/logicsrc` does the
+# same for every push and pull request.
+#
+# `checkout = false`: a job fetches its commit from GitHub instead of having the
+# tree sent to it, which a builder on a slow link cannot pull. So push first.
+
+[ci]
+image = "node:24"
+timeout_secs = 2400
+memory_mb = 8192
+
+[ci.jobs.check]
+checkout = false
+run = """
+set -eu
+apt-get update -qq && apt-get install -y -qq zip unzip openssh-client python3 > /dev/null
+git init -q /src && cd /src
+git remote add origin https://github.com/profullstack/logicsrc.git
+git fetch -q --depth 1 origin "${C0MPUTE_SHA:-master}"
+git checkout -q FETCH_HEAD
+echo "checking $(git rev-parse HEAD)"
+npm install -g --silent "bun@$(node -p 'require("./package.json").packageManager.split("@")[1]')"
+bun install --frozen-lockfile
+bun run check
+bun run schemas:validate
+bun run test:contract
+cd apps/logicsrc-web
+PORT=3100 bun --bun ../../node_modules/next/dist/bin/next start > /tmp/web.log 2>&1 &
+pid=$!
+for i in $(seq 1 60); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/ || true)
+  if [ "$code" = 200 ]; then echo "the site serves under Bun: / -> $code"; kill "$pid"; exit 0; fi
+  sleep 1
+done
+cat /tmp/web.log
+exit 1
+"""
+
+[ci.jobs.e2e]
+checkout = false
+needs = ["check"]
+run = """
+set -eu
+apt-get update -qq && apt-get install -y -qq zip unzip openssh-client python3 > /dev/null
+git init -q /src && cd /src
+git remote add origin https://github.com/profullstack/logicsrc.git
+git fetch -q --depth 1 origin "${C0MPUTE_SHA:-master}"
+git checkout -q FETCH_HEAD
+npm install -g --silent "bun@$(node -p 'require("./package.json").packageManager.split("@")[1]')"
+bun install --frozen-lockfile
+bun run build
+bunx playwright install --with-deps chromium
+CI=true bun run test:e2e
+"""

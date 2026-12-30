@@ -38,6 +38,16 @@ export interface DesktopRecipe {
   family: string;
   /** What breaks during a rotation (roll mode). */
   disruptive?: string;
+  /**
+   * A second value the site issues together with the key (a JWT issuer beside its
+   * secret). It is captured from the same dialog and written beside the key in
+   * every vault, under `name`: one without the other is a broken credential.
+   */
+  companion?: { name: string; what: string; pattern: string };
+  /** A public identifier in the same vault that names the right entry on the page: filled in as {id}. */
+  idFrom?: string;
+  /** A live check of the new value before the old one is revoked (desktop-rotator.ts). */
+  verify?: "google-oauth";
 }
 
 const KEEP = "Never touch any other key. If more than one key ends in {tail}, or you cannot tell which one it is, stop and report ambiguous.";
@@ -120,6 +130,68 @@ export const DESKTOP_RECIPES: Record<string, DesktopRecipe> = {
       "Confirm the change. Leave the new key shown."
     ],
     revokeNote: "changing the Global API Key already killed the old one"
+  },
+  "firefox-addons": {
+    id: "firefox-addons",
+    title: "Firefox Add-ons API credentials",
+    url: "https://addons.mozilla.org/en-US/developers/addon/api/key/",
+    mode: "roll",
+    family: "browser-store",
+    pattern: "^[a-f0-9]{64}$",
+    companion: { name: "FIREFOX_JWT_ISSUER", what: "the new JWT issuer", pattern: "^user:\\d+:\\d+$" },
+    disruptive: "Mozilla keeps one API credential per account: regenerating it kills the old one at once, so add-on submissions fail until they read the new one",
+    locate: "The page shows one credential: a \"JWT issuer\" and a \"JWT secret\". There is exactly one; the current secret ends in {oldTail}. If the page asks you to accept an agreement or policy, do not accept it: finish with ROTATION_RESULT: needs-login agreement.",
+    create: [
+      "Click \"Revoke and regenerate credentials\" (not plain \"Revoke\") and confirm.",
+      "Wait for the page to show the new JWT issuer and JWT secret. If the site says the credentials were sent by email or need a confirmation link, finish with ROTATION_RESULT: needs-login confirmation."
+    ],
+    revokeNote: "regenerating the credentials already killed the old ones"
+  },
+  chocolatey: {
+    id: "chocolatey",
+    title: "Chocolatey API key",
+    url: "https://community.chocolatey.org/account",
+    mode: "roll",
+    family: "package-registry",
+    pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+    disruptive: "resetting the Chocolatey API key kills the old one at once, so package pushes fail until they read the new one",
+    locate: "Find the account's API key section (it may be behind an \"API Keys\" link). The current key ends in {oldTail}. Never touch the account's packages, email or password.",
+    create: [
+      "Reset (regenerate) the API key ending in {oldTail} and confirm. If the page lists several keys and none ends in {oldTail}, change nothing and report not-found.",
+      "Leave the new key shown."
+    ],
+    revokeNote: "resetting the key already killed the old one"
+  },
+  "google-oauth-client-secret": {
+    id: "google-oauth-client-secret",
+    title: "Google OAuth client secret",
+    url: "https://console.cloud.google.com/auth/clients",
+    mode: "two-phase",
+    family: "google",
+    pattern: "^GOCSPX-[A-Za-z0-9_-]{20,}$",
+    idFrom: "CHROME_CLIENT_ID",
+    verify: "google-oauth",
+    locate: "Open the OAuth client whose client ID is {id} (use the project picker if it is not listed; if no project has it, report not-found). Under \"Client secrets\" each secret shows its last characters: the old one ends in {oldTail}.",
+    create: [
+      "Click \"Add secret\". Do not disable or delete the old secret. If the client already has two secrets, change nothing and report ambiguous.",
+      "Leave the new secret shown (it is shown only once)."
+    ],
+    revoke: [
+      "Open the OAuth client whose client ID is {id}. Under \"Client secrets\", disable the secret ending in {tail}, then delete it, and confirm.",
+      "Never delete the OAuth client itself.",
+      KEEP
+    ]
+  },
+  "edge-addons": {
+    id: "edge-addons",
+    title: "Edge Add-ons API key",
+    url: "https://partner.microsoft.com/en-us/dashboard/microsoftedge/publishapi",
+    mode: "two-phase",
+    family: "browser-store",
+    pattern: "^\\S{24,}$",
+    locate: "The Publish API page shows the client ID and a list of API keys with their creation and expiry dates. If the keys show their last characters, the old one ends in {oldTail}; if you cannot tell which one it is, change nothing and report ambiguous.",
+    create: ["Create a new API key for the same client ID. Do not delete the old one.", "Leave the new key shown."],
+    revoke: ["Delete the API key ending in {tail} and confirm.", KEEP]
   },
   anthropic: {
     id: "anthropic",
