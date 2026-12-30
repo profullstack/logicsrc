@@ -10,7 +10,7 @@
 # tree sent to it, which a builder on a slow link cannot pull. So push first.
 
 [ci]
-image = "node:22"
+image = "node:24"
 timeout_secs = 2400
 memory_mb = 8192
 
