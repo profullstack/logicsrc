@@ -18,6 +18,7 @@ memory_mb = 8192
 checkout = false
 run = """
 set -eu
+apt-get update -qq && apt-get install -y -qq zip unzip openssh-client python3 > /dev/null
 git init -q /src && cd /src
 git remote add origin https://github.com/profullstack/logicsrc.git
 git fetch -q --depth 1 origin "${C0MPUTE_SHA:-master}"
@@ -45,6 +46,7 @@ checkout = false
 needs = ["check"]
 run = """
 set -eu
+apt-get update -qq && apt-get install -y -qq zip unzip openssh-client python3 > /dev/null
 git init -q /src && cd /src
 git remote add origin https://github.com/profullstack/logicsrc.git
 git fetch -q --depth 1 origin "${C0MPUTE_SHA:-master}"
