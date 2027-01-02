@@ -1,4 +1,6 @@
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { homedir } from "node:os";
 import { EmailRecoveryError } from "@logicsrc/opencreds";
 import type {
@@ -38,6 +40,14 @@ export function accountRemoteFor(store: VaultStore): SyncRemote | undefined {
   return createAccountRemote(resolveApiUrl(identity), identity.apiToken, identity.email);
 }
 
+const gzipAsync = promisify(gzip);
+/** Above this a body is worth compressing. */
+const GZIP_FROM = 64 * 1024;
+/** A whole vault in one request, on a slow uplink. */
+const TRANSFER_TIMEOUT_MS = 300_000;
+/** What a server from before whole-vault pushes accepts. */
+const SMALL_PUSH = 200;
+
 class HttpError extends Error {
   constructor(message: string, readonly status: number, readonly body: Record<string, unknown>) {
     super(message);
@@ -54,12 +64,19 @@ export function createAccountRemote(apiUrl: string, token: string, email?: strin
     }
   })();
 
-  async function call(method: string, path: string, body?: unknown, ok: number[] = []): Promise<{ status: number; body: Record<string, unknown> }> {
+  async function call(method: string, path: string, body?: unknown, ok: number[] = [], timeoutMs = 15_000): Promise<{ status: number; body: Record<string, unknown> }> {
+    const text = body ? JSON.stringify(body) : undefined;
+    const packed = text && text.length >= GZIP_FROM ? new Uint8Array(await gzipAsync(text)) : undefined;
     const res = await fetch(`${base}${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15_000),
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/json",
+        ...(text ? { "content-type": "application/json" } : {}),
+        ...(packed ? { "content-encoding": "gzip" } : {}),
+      },
+      body: packed ?? text,
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok && !ok.includes(res.status)) {
@@ -87,12 +104,23 @@ export function createAccountRemote(apiUrl: string, token: string, email?: strin
     },
 
     async listItems(since: number) {
-      const { body } = await call("GET", `/api/opencreds/items?since=${since}`);
+      const { body } = await call("GET", `/api/opencreds/items?since=${since}`, undefined, [], TRANSFER_TIMEOUT_MS);
       return { items: body.items as RemoteItem[], cursor: Number(body.cursor) };
     },
 
     async putItems(changes: Array<{ id: string; envelope: Envelope | null; baseRevision: number }>) {
-      const { body } = await call("PUT", "/api/opencreds/items", { changes });
+      const { status, body } = await call("PUT", "/api/opencreds/items", { changes }, [413], TRANSFER_TIMEOUT_MS);
+      if (status === 413) {
+        // An older server, or a proxy with a smaller cap: send it in pieces.
+        if (changes.length <= SMALL_PUSH) throw new HttpError(String(body.error || "The push is too large for the server."), status, body);
+        const all: Awaited<ReturnType<SyncRemote["putItems"]>> = { applied: [], conflicts: [] };
+        for (let i = 0; i < changes.length; i += SMALL_PUSH) {
+          const part = await this.putItems(changes.slice(i, i + SMALL_PUSH));
+          all.applied.push(...part.applied);
+          all.conflicts.push(...part.conflicts);
+        }
+        return all;
+      }
       return {
         applied: body.applied as Array<{ id: string; revision: number; seq: number }>,
         conflicts: body.conflicts as RemoteItem[],

@@ -88,7 +88,9 @@ export class DivergedVaultError extends SyncError {}
 // An id becomes a filename. A remote that sends "../meta" must not get to
 // write outside items/, so anything but a plain id is refused outright.
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const PUSH_BATCH = 200;
+
+/** Below this a push is over before a progress line could be read. */
+const ANNOUNCE_FROM = 500;
 
 const emptyState = (): SyncState => ({ cursor: 0, metaRevision: 0, foldersRevision: 0, items: {} });
 
@@ -197,6 +199,7 @@ export async function pushVault(
   remote: SyncRemote,
   userKey?: Uint8Array,
   report = newReport(),
+  onProgress?: (text: string) => void,
 ): Promise<SyncReport> {
   const local = store.readMeta();
   if (!local) return report;
@@ -244,24 +247,24 @@ export async function pushVault(
   for (let round = 0; round < 2; round++) {
     const changes = pending();
     if (changes.length === 0) break;
-    for (let i = 0; i < changes.length; i += PUSH_BATCH) {
-      const batch = changes.slice(i, i + PUSH_BATCH);
-      const { applied, conflicts } = await remote.putItems(batch);
-      const byId = new Map(batch.map((c) => [c.id, c]));
-      for (const a of applied) {
-        const sent = byId.get(a.id);
-        if (sent?.envelope) {
-          store.putEnvelope({ ...sent.envelope, revision: a.revision });
-          state.items[a.id] = a.revision;
-          report.pushed++;
-        } else {
-          delete state.items[a.id];
-          report.deleted++;
-        }
+    // Everything in one request: the remote decides how to carry it.
+    if (changes.length >= ANNOUNCE_FROM) onProgress?.(`sending ${changes.length} items…`);
+    const { applied, conflicts } = await remote.putItems(changes);
+    const byId = new Map(changes.map((c) => [c.id, c]));
+    for (const a of applied) {
+      const sent = byId.get(a.id);
+      if (sent?.envelope) {
+        store.putEnvelope({ ...sent.envelope, revision: a.revision });
+        state.items[a.id] = a.revision;
+        report.pushed++;
+      } else {
+        delete state.items[a.id];
+        report.deleted++;
       }
-      for (const theirs of conflicts) {
-        await resolveConflict(store, state, theirs, byId.get(theirs.id)!, userKey, local.namespace, report);
-      }
+    }
+    state.cursor = advanceCursor(state.cursor, applied);
+    for (const theirs of conflicts) {
+      await resolveConflict(store, state, theirs, byId.get(theirs.id)!, userKey, local.namespace, report);
     }
   }
 
@@ -271,6 +274,20 @@ export async function pushVault(
 
   store.writeSyncState(state);
   return report;
+}
+
+/**
+ * Skip past our own push, so the next pull does not download it again. Only
+ * when the sequence numbers run on from the cursor with no gap: a gap is
+ * another machine's change, which the next pull still has to fetch.
+ */
+function advanceCursor(cursor: number, applied: Array<{ seq: number }>): number {
+  let next = cursor;
+  for (const seq of applied.map((a) => a.seq).sort((a, b) => a - b)) {
+    if (seq !== next + 1) return cursor;
+    next = seq;
+  }
+  return next;
 }
 
 async function resolveConflict(
@@ -363,9 +380,9 @@ async function syncFolders(
 }
 
 /** Pull then push: what `sync` runs, and what the hooks run around a command. */
-export async function syncVault(store: VaultStore, remote: SyncRemote, userKey?: Uint8Array): Promise<SyncReport> {
+export async function syncVault(store: VaultStore, remote: SyncRemote, userKey?: Uint8Array, onProgress?: (text: string) => void): Promise<SyncReport> {
   const report = await pullVault(store, remote);
-  return pushVault(store, remote, userKey, report);
+  return pushVault(store, remote, userKey, report, onProgress);
 }
 
 /** One line for a person, or "" when nothing moved. */

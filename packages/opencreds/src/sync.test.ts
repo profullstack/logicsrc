@@ -122,6 +122,45 @@ describe("vault sync", () => {
     expect(await names(b, userKey)).toEqual(["Bank", "GitHub"]);
   });
 
+  it("a big push is one request, says so, and is not downloaded again", async () => {
+    const acct = fakeAccount();
+    const a = machine();
+    const { userKey } = await newVault(a);
+    const sample = await encryptItem(userKey, createItem("login", { name: "x" }), "opencreds");
+    for (let i = 0; i < 600; i++) a.writeEnvelope({ ...sample, id: `item-${i}` });
+
+    const sizes: number[] = [];
+    const since: number[] = [];
+    const remote: SyncRemote = {
+      ...acct.remote,
+      putItems: (changes) => (sizes.push(changes.length), acct.remote.putItems(changes)),
+      listItems: (n) => (since.push(n), acct.remote.listItems(n)),
+    };
+    const said: string[] = [];
+    await pushVault(a, remote, userKey, undefined, (t) => said.push(t));
+    expect(sizes).toEqual([600]);
+    expect(said).toEqual(["sending 600 items…"]);
+
+    expect((await pullVault(a, remote)).pulled).toBe(0);
+    expect(since).toEqual([600]);
+  });
+
+  it("another machine's change just before our push is still pulled", async () => {
+    const acct = fakeAccount();
+    const a = machine();
+    const b = machine();
+    const { userKey } = await newVault(a);
+    await add(a, userKey, "First");
+    await syncVault(a, acct.remote, userKey);
+    await pullVault(b, acct.remote);
+    await add(b, userKey, "FromB");
+    await pushVault(b, acct.remote, userKey);
+    await add(a, userKey, "FromA");
+    await pushVault(a, acct.remote, userKey);
+    expect((await pullVault(a, acct.remote)).pulled).toBe(1);
+    expect(await names(a, userKey)).toEqual(["First", "FromA", "FromB"]);
+  });
+
   it("the account holds only ciphertext", async () => {
     const acct = fakeAccount();
     const a = machine();

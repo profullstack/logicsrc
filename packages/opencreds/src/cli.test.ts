@@ -8,7 +8,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -225,6 +225,16 @@ describe("export and import", () => {
     expect(result.code).toBe(3);
     expect(JSON.parse((await cli(["status", "--json"])).stdout).itemCount).toBe(before);
   }, 60_000);
+
+  it("an import leaves the items it did not change alone, so sync does not resend them", async () => {
+    const read = () =>
+      Object.fromEntries(readdirSync(join(home, "items")).map((f) => [f, readFileSync(join(home, "items", f), "utf8")]));
+    const before = read();
+    expect(Object.keys(before).length).toBeGreaterThan(0);
+    const result = await authed(["import", join(home, "vault.opencreds"), "--passphrase-stdin"], EXPORT_PASSPHRASE);
+    expect(result.code).toBe(0);
+    expect(read()).toEqual(before);
+  });
 
   it("imports a Bitwarden CSV and reports the rows it skipped", async () => {
     const csv = join(home, "bitwarden.csv");

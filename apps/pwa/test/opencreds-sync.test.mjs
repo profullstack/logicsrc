@@ -8,33 +8,36 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { gzipSync } from "node:zlib";
 import express from "express";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { db, run, isPostgres } = await import("../src/db.mjs");
-const { opencredsRouter } = await import("../src/routes/opencreds.mjs");
+const { largePushParser, opencredsRouter } = await import("../src/routes/opencreds.mjs");
+const { createApiKey } = await import("../src/lib/apikey.mjs");
 
 if (isPostgres) {
   await db.execute("DROP SCHEMA public CASCADE");
   await db.execute("CREATE SCHEMA public");
 }
-for (const file of ["001_auth.sql", "004_opencreds_sync.sql"]) {
+for (const file of ["001_auth.sql", "002_credshare.sql", "004_opencreds_sync.sql", "005_machine_keys.sql"]) {
   const sql = readFileSync(join(here, "..", "src", isPostgres ? "migrations-pg" : "migrations", file), "utf8");
   for (const statement of sql.split(/;\s*$/m).map((s) => s.trim()).filter(Boolean)) await db.execute(statement);
 }
 for (const uid of ["u1", "u2"]) await run(`INSERT INTO users (id, email, created_at) VALUES (?,?,?)`, [uid, `${uid}@e.test`, Date.now()]);
 
 const app = express();
+app.use("/api/opencreds/items", largePushParser);
 app.use(express.json({ limit: "10mb" }));
 app.use((req, _res, next) => { req.user = req.get("x-user") ? { id: req.get("x-user") } : null; next(); });
 app.use(opencredsRouter);
 const server = app.listen(0);
 await new Promise((r) => server.once("listening", r));
-const base = `http://127.0.0.1:${server.address().port}`;
+const origin = `http://127.0.0.1:${server.address().port}`;
 test.after(() => new Promise((r) => server.close(r)));
 
 async function call(user, method, path, body) {
-  const res = await fetch(base + path, {
+  const res = await fetch(origin + path, {
     method,
     headers: { ...(user ? { "x-user": user } : {}), ...(body ? { "content-type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined
@@ -109,6 +112,51 @@ test("malformed changes are refused before anything is written", async () => {
   const noBase = await call("u1", "PUT", "/api/opencreds/items", { changes: [{ id: "a", envelope: env("a", "x") }] });
   assert.equal(noBase.status, 422);
   assert.equal((await call("u1", "PUT", "/api/opencreds/vault/meta", { meta: "nope", baseRevision: 0 })).status, 422);
+});
+
+test("an item twice in one push is refused", async () => {
+  const c = { id: "twice", envelope: env("twice", "x"), baseRevision: 0 };
+  assert.equal((await call("u1", "PUT", "/api/opencreds/items", { changes: [c, c] })).status, 422);
+});
+
+test("a whole vault goes up in one gzipped request, with a seq per item", async () => {
+  const { plaintext } = await createApiKey("u2");
+  await call("u2", "PUT", "/api/opencreds/vault/meta", { meta: meta("u2"), baseRevision: 0 });
+  const N = 19_073;
+  const push = async (key, base, tag = base) => {
+    const changes = Array.from({ length: N }, (_, i) => ({ id: `v${i}`, envelope: env(`v${i}`, `${tag}-${"x".repeat(600)}`), baseRevision: base }));
+    const res = await fetch(`${origin}/api/opencreds/items`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "content-encoding": "gzip" },
+      body: gzipSync(JSON.stringify({ changes }))
+    });
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+  for (const base of [0, 1]) {
+    const started = Date.now();
+    const r = await push(plaintext, base);
+    console.log(`push at base ${base}: ${Date.now() - started} ms`);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.applied.length, N);
+    assert.equal(r.body.conflicts.length, 0);
+    assert.equal(new Set(r.body.applied.map((a) => a.seq)).size, N);
+  }
+  // The same push again (its answer got lost) still counts as applied.
+  assert.equal((await push(plaintext, 1)).body.applied.length, N);
+  const stale = await push(plaintext, 1, "stale");
+  assert.equal(stale.body.applied.length, 0);
+  assert.equal(stale.body.conflicts.length, N);
+  assert.equal(stale.body.conflicts[0].revision, 2);
+  // No valid key, no large body: refused before it is stored.
+  assert.notEqual((await push("lsk_wrong", 2)).status, 200);
+});
+
+test("two pushes at once: every seq is still unique", async () => {
+  const mk = (tag) => Array.from({ length: 50 }, (_, i) => ({ id: `${tag}${i}`, envelope: env(`${tag}${i}`, "c"), baseRevision: 0 }));
+  const rs = await Promise.all(["p", "q", "r"].map((t) => call("u1", "PUT", "/api/opencreds/items", { changes: mk(t) })));
+  const seqs = rs.flatMap((r) => r.body.applied.map((a) => a.seq));
+  assert.equal(seqs.length, 150);
+  assert.equal(new Set(seqs).size, 150);
 });
 
 test("folders follow the same revision rule", async () => {

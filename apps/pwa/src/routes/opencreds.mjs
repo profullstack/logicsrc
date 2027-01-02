@@ -11,14 +11,34 @@
 // different passwords both win, and two editing the same one find out.
 //
 // Auth: browser session or `Bearer lsk_…` (the logicsrc CLI). Mounted at /api/opencreds.
-import { Router } from "express";
-import { get, all, run } from "../db.mjs";
+import express, { Router } from "express";
+import { get, all, run, batch } from "../db.mjs";
 import { bearer, keyForBearer } from "../lib/apikey.mjs";
 
 export const opencredsRouter = Router();
 
-/** Upper bound on one push, in items. The client batches below this. */
-export const MAX_ITEMS_PER_PUSH = 500;
+/** Upper bound on one push, in items: a whole vault goes up in one request. */
+export const MAX_ITEMS_PER_PUSH = 50_000;
+
+/** Rows per SQL statement, well under both engines' bound-parameter limits. */
+const ROWS_PER_STATEMENT = 1000;
+
+/**
+ * Body parser for a push. A whole vault is tens of megabytes of JSON (and gzip
+ * is inflated here), so the large cap is only for a caller whose key already
+ * checked out. Everyone else falls through to the ordinary parser.
+ */
+const parseLargePush = express.json({ limit: "64mb" });
+export async function largePushParser(req, res, next) {
+  if (req.method !== "PUT") return next();
+  try {
+    const found = await keyForBearer(bearer(req));
+    if (!found || found.key.kind === "machine") return next();
+  } catch (e) {
+    return next(e);
+  }
+  parseLargePush(req, res, next);
+}
 
 function api(handler) {
   return async (req, res) => {
@@ -59,8 +79,23 @@ function itemJson(row) {
 }
 
 const vaultRow = (userId) => get(`SELECT * FROM opencreds_vaults WHERE user_id = ?`, [userId]);
-const itemRow = (userId, id) => get(`SELECT * FROM opencreds_items WHERE user_id = ? AND id = ?`, [userId, id]);
-const NEXT_SEQ = `(SELECT COALESCE(MAX(seq), 0) + 1 FROM opencreds_items WHERE user_id = ?)`;
+const MAX_SEQ = `(SELECT COALESCE(MAX(seq), 0) FROM opencreds_items WHERE user_id = ?)`;
+
+function chunks(list, size = ROWS_PER_STATEMENT) {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+}
+
+async function itemRows(userId, ids) {
+  const rows = new Map();
+  for (const part of chunks(ids)) {
+    const found = await all(
+      `SELECT * FROM opencreds_items WHERE user_id = ? AND id IN (${part.map(() => "?").join(",")})`, [userId, ...part]);
+    for (const row of found) rows.set(row.id, row);
+  }
+  return rows;
+}
 
 // ---- the vault: meta + folders ----
 opencredsRouter.get("/api/opencreds/vault", api(async (_req, res, user) => {
@@ -135,26 +170,47 @@ opencredsRouter.put("/api/opencreds/items", api(async (req, res, user) => {
       (c.envelope === null || (isObject(c.envelope) && c.envelope.id === c.id && typeof c.envelope.ciphertext === "string" && typeof c.envelope.iv === "string"));
     if (!ok) return res.status(422).json({ error: `Malformed change${isObject(c) && c.id ? ` for ${c.id}` : ""}.` });
   }
+  if (new Set(changes.map((c) => c.id)).size !== changes.length) return res.status(422).json({ error: "An item may appear once per push." });
   if (!(await vaultRow(user.id))) return res.status(409).json({ error: "Push the vault meta first." });
 
-  const applied = [], conflicts = [];
-  for (const c of changes) {
+  const now = Date.now();
+  const writes = changes.map((c) => {
     // The server's revision is authoritative; the client's local counter is not stored.
     const envelope = c.envelope ? JSON.stringify((({ revision: _r, ...rest }) => rest)(c.envelope)) : null;
     const type = c.envelope && Number.isInteger(c.envelope.type) ? c.envelope.type : null;
-    const now = Date.now();
-    if (c.baseRevision === 0) {
-      await run(`INSERT INTO opencreds_items (user_id, id, type, envelope, revision, seq, updated_at) VALUES (?,?,?,?,1,${NEXT_SEQ},?) ON CONFLICT (user_id, id) DO NOTHING`,
-        [user.id, c.id, type, envelope, user.id, now]);
+    return { id: c.id, base: c.baseRevision, envelope, type };
+  });
+
+  // An update needs its row to exist; an upsert alone would create it.
+  const before = await itemRows(user.id, writes.filter((w) => w.base > 0).map((w) => w.id));
+  const landing = writes.filter((w) => w.base === 0 || before.has(w.id));
+
+  if (landing.length > 0) {
+    // One transaction, one statement per thousand rows. Touching the vault row
+    // first locks it, so two pushes from one account take turns and seq stays unique.
+    await batch([
+      { sql: `UPDATE opencreds_vaults SET updated_at = ? WHERE user_id = ?`, args: [now, user.id] },
+      ...chunks(landing).map((part) => ({
+        sql:
+          `INSERT INTO opencreds_items (user_id, id, type, envelope, revision, seq, updated_at) VALUES ` +
+          part.map((_w, i) => `(?,?,?,?,?,${MAX_SEQ} + ${i + 1},?)`).join(",") +
+          ` ON CONFLICT (user_id, id) DO UPDATE SET type = excluded.type, envelope = excluded.envelope,` +
+          ` revision = excluded.revision, seq = excluded.seq, updated_at = excluded.updated_at` +
+          ` WHERE opencreds_items.revision = excluded.revision - 1`,
+        args: part.flatMap((w) => [user.id, w.id, w.type, w.envelope, w.base + 1, user.id, now])
+      }))
+    ]);
+  }
+
+  // Read back: our exact envelope at base+1 means this write is the one that landed.
+  const after = await itemRows(user.id, writes.map((w) => w.id));
+  const applied = [], conflicts = [];
+  for (const w of writes) {
+    const row = after.get(w.id);
+    if (row && (row.envelope ?? null) === w.envelope && Number(row.revision) === w.base + 1) {
+      applied.push({ id: w.id, revision: Number(row.revision), seq: Number(row.seq) });
     } else {
-      await run(`UPDATE opencreds_items SET type = ?, envelope = ?, revision = revision + 1, seq = ${NEXT_SEQ}, updated_at = ? WHERE user_id = ? AND id = ? AND revision = ?`,
-        [type, envelope, user.id, now, user.id, c.id, c.baseRevision]);
-    }
-    const row = await itemRow(user.id, c.id);
-    if (row && (row.envelope ?? null) === envelope && Number(row.revision) === c.baseRevision + 1) {
-      applied.push({ id: c.id, revision: Number(row.revision), seq: Number(row.seq) });
-    } else {
-      conflicts.push(row ? itemJson(row) : { id: c.id, envelope: null, revision: 0, seq: 0 });
+      conflicts.push(row ? itemJson(row) : { id: w.id, envelope: null, revision: 0, seq: 0 });
     }
   }
   res.json({ applied, conflicts });

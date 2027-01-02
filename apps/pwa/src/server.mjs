@@ -19,7 +19,7 @@ import { rotationRouter } from "./routes/rotation.mjs";
 import { autoRotationRouter } from "./routes/auto-rotation.mjs";
 import { sweepAutoRotation } from "./lib/auto-rotation.mjs";
 import { apiKeysRouter } from "./routes/apikeys.mjs";
-import { opencredsRouter } from "./routes/opencreds.mjs";
+import { largePushParser, opencredsRouter } from "./routes/opencreds.mjs";
 import { vaultRecoveryRouter } from "./routes/vault-recovery.mjs";
 import { keyringRouter } from "./routes/keyring.mjs";
 import { keyringShareRouter, publicKeysRouter } from "./routes/keyring-share.mjs";
@@ -43,6 +43,7 @@ app.use(securityHeaders);
 // body parsing — keep the raw body for HMAC signature verification
 // A vault push carries hundreds of encrypted items; parse it under a larger cap
 // first. The global parser below skips a body that is already parsed.
+app.use("/api/opencreds/items", largePushParser);
 app.use("/api/opencreds", express.json({ limit: "10mb" }));
 // A post-quantum vault grant is ~2.2 KB of base64 (an ML-KEM-1024 ciphertext rides in
 // it), and an identity rotation re-seals every grant a person holds in ONE
