@@ -1204,7 +1204,11 @@ vault stays zero-knowledge. See docs/opencreds/security.md for the trade-off.`))
         }
 
         store.writeFolders(merged.folders);
+        // Only what the merge added or replaced: rewriting an untouched item
+        // gives it a new revision, and sync would send the whole vault again.
+        const untouched = new Set(existing.items);
         for (const item of merged.items) {
+          if (untouched.has(item)) continue;
           store.writeEnvelope(await encryptItem(userKey, item, meta.namespace));
         }
         store.appendAudit(auditEvent({ action: "database.import", itemCount: incoming.items.length }));
@@ -1321,6 +1325,7 @@ function registerSync(
   const say = (text: string) => {
     if (text) process.stderr.write(`${text}\n`);
   };
+  const progress = (remote: SyncRemote) => (text: string) => say(`vault sync (${remote.label}): ${text}`);
   const warn = (err: unknown) => {
     const message = (err as Error).message;
     say(
@@ -1351,7 +1356,7 @@ function registerSync(
     const remote = remoteFor(store);
     if (!remote || !store.exists()) return;
     try {
-      say(describeSync(await pushVault(store, remote, unlockedKey), remote.label));
+      say(describeSync(await pushVault(store, remote, unlockedKey, undefined, progress(remote)), remote.label));
     } catch (err) {
       warn(err);
     }
@@ -1413,7 +1418,7 @@ function registerSync(
         }
 
         const key = store.exists() ? (readSession(store.baseDir) ?? undefined) : undefined;
-        const report = await syncVault(store, remote, key);
+        const report = await syncVault(store, remote, key, progress(remote));
         process.stdout.write(`${describeSync(report, remote.label) || `vault sync (${remote.label}): up to date`}\n`);
         if (!key && store.exists()) {
           process.stderr.write(`Folders sync on the next unlocked command (or \`${cli} unlock --persist\` first).\n`);
